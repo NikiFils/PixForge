@@ -1,5 +1,9 @@
-#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# ВАЖНО: первая строка файла не должна быть Unix-shebang (#!/usr/bin/env python3).
+# Python Launcher из Windows читает shebang и пытается запустить «python3.exe»,
+# а в PATH первым идёт Store-alias из %LOCALAPPDATA%\Microsoft\WindowsApps,
+# который указывает в C:\Program Files\WindowsApps\...PythonManager\python3.exe
+# и падает с «Отказано в доступе» (окно «Python Launcher is sorry to say ...»).
 """
 PixForge — универсальный конвертер изображений и PSD.
 
@@ -16,10 +20,15 @@ PixForge — универсальный конвертер изображени�
 Репозиторий:  https://github.com/NikiFils/PixForge
 Автор:        NikiFils
 Лицензия:     MIT
+
+Зависимости:  ставятся отдельным файлом PixForge_launcher.pyw — он читает
+              список REQUIRED_PACKAGES прямо из этого файла. Сам PixForge
+              только проверяет библиотеки и, если их нет, просит запустить
+              лончер (окно — через user32.MessageBoxW, без tkinter и pip).
 """
 
 import sys, os, io, re, csv, json, datetime, fnmatch, traceback, zipfile
-import subprocess, importlib, importlib.util, threading, queue, time
+import importlib, importlib.util, threading, time, unicodedata
 import base64, xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -27,7 +36,7 @@ from pathlib import Path
 #  МЕТАДАННЫЕ ПРИЛОЖЕНИЯ
 # ============================================================================
 APP_NAME    = "PixForge"
-APP_VERSION = "1.0"
+APP_VERSION = "1.0"          # версия зафиксирована; больше не меняется
 APP_TAGLINE = "Универсальный конвертер изображений и PSD"
 APP_AUTHOR  = "NikiFils"
 APP_YEAR    = "2026"
@@ -38,22 +47,68 @@ __version__ = APP_VERSION
 __author__  = APP_AUTHOR
 __license__ = APP_LICENSE
 
+# Образец для полей «Префикс»/«Суффикс» и для подсказки-примера под ними
+# (`render.png → web_render_ps.png`). Один источник правды на весь UI.
+NAME_PLACEHOLDER_PREFIX = "web_"
+NAME_PLACEHOLDER_SUFFIX = "_ps"
+NAME_SAMPLE_STEM = "render"
+
+# Подпись блока «Изменять имена файлов при сохранении». Одна константа на
+# чекбокс и на самопроверку вёрстки: второй такой блок в интерфейсе
+# появиться не должен — это ловится в _verify_name_block().
+NAME_BLOCK_LABEL = "Изменять имена файлов при сохранении"
+
+# Подписи НАД полями ввода префикса и суффикса. Раньше два поля выглядели
+# одинаково и было непонятно, где префикс, а где суффикс — теперь над каждым
+# полем стоит своя маленькая подпись (HINT_SIZE).
+NAME_PREFIX_LABEL = "Префикс"
+NAME_SUFFIX_LABEL = "Суффикс"
+
 # ============================================================================
 #  ПУТИ И ФАЙЛЫ
 # ============================================================================
-PIP_LOG  = Path(__file__).parent / "pixforge_pip.log"
-LOG_PATH = Path(__file__).parent / "pixforge_error.log"
-SETTINGS_FILE = Path.home() / ".pixforge_settings.json"
+def _user_data_dir():
+    """Папка данных приложения: %APPDATA%\\PixForge (A30).
+
+    Раньше настройки лежали в `~/.pixforge_settings.json` — нестандартно для
+    Windows и недоступно при перенаправленных профилях. Теперь используется
+    %APPDATA%, фолбэки — %LOCALAPPDATA% и домашняя папка.
+    """
+    try:
+        base = os.getenv("APPDATA") or os.getenv("LOCALAPPDATA")
+    except Exception:
+        base = None
+    root = Path(base) if base else Path.home()
+    return root / APP_NAME
+
+DATA_DIR      = _user_data_dir()
+LOG_PATH      = DATA_DIR / "pixforge_error.log"
+SETTINGS_FILE = DATA_DIR / "settings.json"
+# Пакеты, которые лончер уже пытался поставить и не смог. Файл пишет
+# PixForge_launcher.pyw, приложение только читает (см. _install_skipped).
+SKIP_INSTALL_FILE = Path(__file__).parent / ".pixforge_skip_install.json"
 # Старые файлы настроек (для миграции с предыдущих версий)
 _LEGACY_SETTINGS_FILES = [
+    Path.home() / ".pixforge_settings.json",
     Path.home() / ".psd_converter_gui.json",
 ]
+# Отладочный режим: в лог пишется всё, что раньше молча отбрасывалось (A22).
+DEBUG = str(os.getenv("PIXFORGE_DEBUG", "")).strip().lower() not in ("", "0", "false", "no")
 
 # ============================================================================
-#  ЗАВИСИМОСТИ
+#  ЗАВИСИМОСТИ  (здесь только ПРОВЕРКА — устанавливает PixForge_launcher.pyw)
 # ============================================================================
+# Список ниже читает лончер (PixForge_launcher.pyw) через ast.literal_eval,
+# поэтому новую библиотеку достаточно добавить сюда — лончер подхватит её сам.
+# Формат: (имя для import, имя пакета для pip, описание, обязательность)
 REQUIRED_PACKAGES = [
-    ("flet","flet","UI",True),("PIL","pillow","Изображения",True),
+    ("flet","flet","UI",True),
+    # Flet 1.x поднимает локальный сервер из отдельного пакета flet_web
+    # (flet/fastapi/__init__.py импортирует flet_web.fastapi). Без него
+    # приложение не стартует вовсе — поэтому пакет обязательный. В сборке
+    # его упаковывает build_exe.py (`--collect-all flet_web`).
+    ("flet_web","flet-web","сервер Flet",True),
+    ("PIL","pillow","Изображения",True),
     ("psd_tools","psd-tools","PSD",True),
     ("openpyxl","openpyxl","Excel",False),
     ("gspread","gspread","Sheets",False),("google.auth","google-auth","Google",False),
@@ -62,191 +117,128 @@ REQUIRED_PACKAGES = [
     ("pillow_avif","pillow-avif-plugin","AVIF",False),
 ]
 
-def _log_exc(t,v,tb):
+# Имя лончера показывается в окне, если библиотек не хватает.
+LAUNCHER_NAME = "PixForge_launcher.pyw"
+
+def _log_text(text, level="INFO"):
+    """Записать строку в pixforge_error.log (вместо print под pythonw.exe — A19)."""
     try:
-        with LOG_PATH.open("a",encoding="utf-8") as f:
-            f.write(f"\n--- {datetime.datetime.now():%Y-%m-%d %H:%M:%S} ---\n")
-            traceback.print_exception(t,v,tb,file=f)
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            for line in str(text).splitlines() or [""]:
+                f.write(f"[{stamp}] {level}: {line}\n")
     except Exception:
         pass
+
+def _log_exc(t, v, tb):
+    """Трейсбек в лог. Никогда не бросает исключение наружу."""
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(f"\n--- {datetime.datetime.now():%Y-%m-%d %H:%M:%S} ---\n")
+            traceback.print_exception(t, v, tb, file=f)
+    except Exception:
+        pass
+
+def _log_thread_exc(args):
+    """Ошибки фоновых потоков тоже должны попадать в лог (A18).
+
+    `sys.excepthook` перехватывает только главный поток; под pythonw.exe у
+    `threading.Thread` нет консоли, и трейсбек исчезал полностью.
+    """
+    _log_exc(getattr(args, "exc_type", Exception),
+             getattr(args, "exc_value", None),
+             getattr(args, "exc_traceback", None))
+
 sys.excepthook = _log_exc
+try:
+    threading.excepthook = _log_thread_exc          # Python 3.8+
+except Exception:
+    pass
 
 def _is_installed(n):
+    """True, если модуль n доступен текущему интерпретатору."""
     try:
         return importlib.util.find_spec(n) is not None
     except Exception:
         return False
 
-def _is_frozen():
-    return getattr(sys,"frozen",False)
+def _install_skipped():
+    """Пакеты, которые лончер уже пытался поставить и не смог.
 
-def _real_python():
-    e = sys.executable or "python"
-    p = Path(e)
-    if p.name.lower() == "pythonw.exe":
-        c = p.with_name("python.exe")
-        if c.is_file():
-            return str(c)
-    return e
-
-def _pip_available():
+    Файл `.pixforge_skip_install.json` пишет PixForge_launcher.pyw, приложение
+    только читает его — чтобы не показывать окно про один и тот же пакет при
+    каждом запуске (например, pillow-avif-plugin под Python 3.15).
+    """
     try:
-        fl = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        r = subprocess.run([_real_python(),"-m","pip","--version"],
-                           capture_output=True,text=True,timeout=20,creationflags=fl)
-        return r.returncode == 0
+        return set(json.loads(SKIP_INSTALL_FILE.read_text(encoding="utf-8")))
     except Exception:
-        return False
+        return set()
 
-def _missing():
+def _missing_packages():
+    """Недостающие пакеты: [{'import_name','pip_name','description','critical'}]."""
+    skip = _install_skipped()
     return [{"import_name":i,"pip_name":p,"description":d,"critical":c}
-            for i,p,d,c in REQUIRED_PACKAGES if not _is_installed(i)]
+            for i,p,d,c in REQUIRED_PACKAGES
+            if not _is_installed(i) and p not in skip]
 
-def _restart():
-    s = Path(__file__).resolve()
+def _msgbox(text, title=APP_NAME, icon=0x40):
+    """Окно сообщения средствами Windows API — без сторонних библиотек.
+
+    Нужен именно ctypes, а не tkinter/flet: окно показывается ДО импорта Flet,
+    когда ни одна графическая библиотека проекта ещё не загружена.
+    """
     try:
-        args = ([sys.executable]+sys.argv[1:]) if _is_frozen() else [sys.executable,str(s)]+sys.argv[1:]
-        fl = 0
-        if sys.platform == "win32":
-            fl = 0x00000008|0x00000200
-            if Path(sys.executable).name.lower() == "pythonw.exe":
-                fl |= 0x08000000
-        subprocess.Popen(args,close_fds=False,creationflags=fl,cwd=str(Path(__file__).parent))
+        import ctypes
+        MB_SETFOREGROUND = 0x00010000
+        ctypes.windll.user32.MessageBoxW(None, text, title, icon | MB_SETFOREGROUND)
+        return True
+    except Exception:
+        pass
+    try:                                   # фолбэк для не-Windows
+        import tkinter as tk
+        from tkinter import messagebox
+        root = tk.Tk(); root.withdraw()
+        try:
+            (messagebox.showerror if icon == 0x10 else messagebox.showinfo)(
+                title, text, parent=root)
+        finally:
+            root.destroy()
         return True
     except Exception:
         return False
 
-def _install_gui():
-    import tkinter as tk
-    from tkinter import messagebox, scrolledtext
-    miss = _missing()
-    if not miss:
-        return "ok"
+def _dependency_text(miss):
+    """Текст окна про недостающие библиотеки."""
     crit = [p for p in miss if p["critical"]]
-    opt = [p for p in miss if not p["critical"]]
-    L = []
+    opt  = [p for p in miss if not p["critical"]]
+    lines = []
     if crit:
-        L.append("Обязательные:")
-        for p in crit:
-            L.append(f"  • {p['pip_name']} — {p['description']}")
+        lines.append("Не хватает библиотек: " + ", ".join(p["pip_name"] for p in crit))
     if opt:
-        L.append("\nНеобязательные:")
-        for p in opt:
-            L.append(f"  • {p['pip_name']} — {p['description']}")
-    if not _pip_available():
-        r = tk.Tk(); r.withdraw()
-        try:
-            messagebox.showwarning("Зависимости","\n".join(L),parent=r)
-        finally:
-            r.destroy()
-        return "ok" if not crit else "cancel"
-    r = tk.Tk(); r.withdraw()
-    try:
-        if not messagebox.askyesno("Установка","\n".join(L+["\nУстановить?"]),parent=r,default="yes"):
-            return "ok" if not crit else "cancel"
-        win = tk.Toplevel(r); win.title("Установка"); win.geometry("820x580")
-        win.transient(r); win.grab_set(); win.protocol("WM_DELETE_WINDOW",lambda:None)
-        tk.Label(win,text="Устанавливаются:",font=("Segoe UI",11,"bold")).pack(anchor="w",padx=12,pady=(12,4))
-        for p in miss:
-            tk.Label(win,text=f"  • {p['pip_name']} — {p['description']}",fg="#333").pack(anchor="w",padx=12)
-        logw = scrolledtext.ScrolledText(win,height=18,wrap="word",font=("Consolas",9))
-        logw.pack(fill="both",expand=True,padx=12,pady=8)
-        logw.configure(state="disabled")
-        sv = tk.StringVar(value="Подготовка…")
-        tk.Label(win,textvariable=sv,font=("Segoe UI",10,"bold")).pack(pady=(0,6))
-        holder = {"ok":False}
-        btn = tk.Button(win,text="Продолжить",state="disabled",font=("Segoe UI",11,"bold"),
-                        padx=20,pady=8,command=win.destroy)
-        btn.pack(pady=(0,12))
-        q = queue.Queue()
+        lines.append("Не установлены необязательные: " +
+                     ", ".join(f'{p["pip_name"]} ({p["description"]})' for p in opt))
+    lines.append("")
+    lines.append(f"Запустите {LAUNCHER_NAME} — он установит недостающее.")
+    return "\n".join(lines)
 
-        def alog(t):
-            logw.configure(state="normal")
-            logw.insert("end",t+"\n")
-            logw.see("end")
-            logw.configure(state="disabled")
-            try:
-                with PIP_LOG.open("a",encoding="utf-8") as f:
-                    f.write(t+"\n")
-            except Exception:
-                pass
+def _ensure_dependencies():
+    """Обязательных нет — показываем окно и выходим; необязательных — предупреждаем."""
+    miss = _missing_packages()
+    if not miss:
+        return
+    text = _dependency_text(miss)
+    if any(p["critical"] for p in miss):
+        _msgbox(text + "\n\nБез обязательных библиотек PixForge не запустится.",
+                f"{APP_NAME} — не хватает библиотек", 0x10)
+        raise SystemExit(1)
+    _msgbox(text, f"{APP_NAME} — неполный набор библиотек", 0x30)
 
-        def pip1(nm):
-            cmd = [_real_python(),"-m","pip","install","--upgrade","--no-input",nm]
-            fl = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-            try:
-                p = subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
-                                     stdin=subprocess.DEVNULL,text=True,encoding="utf-8",
-                                     errors="replace",creationflags=fl,bufsize=1)
-                for ln in p.stdout:
-                    q.put(("log",ln.rstrip()))
-                p.wait()
-                return p.returncode == 0
-            except Exception as ex:
-                q.put(("log",f"Ошибка: {ex}"))
-                return False
-
-        def work():
-            ok = True
-            tot = len(miss)
-            for i,p in enumerate(miss,1):
-                q.put(("status",f"[{i}/{tot}] {p['pip_name']}…"))
-                q.put(("log",f"\n=== pip install {p['pip_name']} ==="))
-                importlib.invalidate_caches()
-                r1 = pip1(p["pip_name"])
-                q.put(("log",f"[{'OK' if r1 and _is_installed(p['import_name']) else 'FAIL'}]"))
-                if not (r1 and _is_installed(p["import_name"])):
-                    ok = False
-            q.put(("done",ok))
-
-        def poll():
-            try:
-                while True:
-                    m = q.get_nowait()
-                    if m[0] == "log":
-                        alog(m[1])
-                    elif m[0] == "status":
-                        sv.set(m[1])
-                    elif m[0] == "done":
-                        holder["ok"] = m[1]
-                        if m[1]:
-                            sv.set("✔ Готово.")
-                            btn.config(state="normal",bg="#16a34a",fg="white")
-                            win.after(2000,win.destroy)
-                        else:
-                            sv.set("⚠ Ошибки.")
-                            btn.config(state="normal",bg="#dc2626",fg="white")
-                        win.protocol("WM_DELETE_WINDOW",win.destroy)
-                        return
-            except queue.Empty:
-                pass
-            win.after(80,poll)
-
-        threading.Thread(target=work,daemon=True).start()
-        win.after(60,poll)
-        r.wait_window(win)
-        if holder["ok"]:
-            return "restart"
-        if any(p["critical"] for p in _missing()):
-            messagebox.showerror("Не удалось","Обязательные не установились.",parent=r)
-            return "cancel"
-        return "restart"
-    finally:
-        try:
-            r.destroy()
-        except Exception:
-            pass
-
-def _maybe_restart():
-    st = _install_gui()
-    if st == "restart":
-        if _restart():
-            raise SystemExit(0)
-        raise SystemExit(0)
-    elif st == "cancel":
-        raise SystemExit(0)
-
-_maybe_restart()
+# Проверка выполняется только при запуске файла (не при импорте) и ДО import flet:
+# иначе вместо понятного окна пользователь получит голый ImportError без консоли.
+if __name__ == "__main__":
+    _ensure_dependencies()
 
 import flet as ft
 from PIL import Image
@@ -278,6 +270,13 @@ VERY_NARROW_W = 320
 RIGHT_NARROW  = 420
 
 def _safe(cls, **kw):
+    """Создать контрол Flet, отбросив несовместимые параметры.
+
+    Неизвестный параметр раньше исчезал молча (A22). Теперь при
+    PIXFORGE_DEBUG=1 каждый отброшенный параметр пишется в лог — чтобы
+    «тихая потеря настроек» была видна.
+    """
+    name = getattr(cls, "__name__", str(cls))
     for _ in range(30):
         try:
             return cls(**kw)
@@ -285,7 +284,10 @@ def _safe(cls, **kw):
             msg = str(e)
             m = re.search(r"unexpected keyword argument '(\w+)'", msg)
             if m and m.group(1) in kw:
-                kw.pop(m.group(1))
+                dropped = m.group(1)
+                kw.pop(dropped)
+                if DEBUG:
+                    _log_text(f"_safe: {name} — отброшен параметр {dropped}", "DEBUG")
                 continue
             names = re.findall(r"'(\w+)'", msg)
             rem = False
@@ -293,6 +295,8 @@ def _safe(cls, **kw):
                 if k in kw:
                     kw.pop(k)
                     rem = True
+                    if DEBUG:
+                        _log_text(f"_safe: {name} — отброшен параметр {k}", "DEBUG")
                     break
             if rem:
                 continue
@@ -327,8 +331,8 @@ def _dd(**kw):
     return _safe(ft.Dropdown, **kw)
 
 def _cb(**kw):
-    kw.setdefault("checkbox_width", 18)
-    kw.setdefault("checkbox_height", 18)
+    # В Flet 1.x параметров checkbox_width / checkbox_height больше нет,
+    # поэтому размеры чекбокса не задаём (стандартный размер контрола).
     return _safe(ft.Checkbox, **kw)
 
 def _tf(**kw):
@@ -456,6 +460,17 @@ C_ON_VAR       = _col("ON_SURFACE_VARIANT", _col("ON_SURFACE","#888"))
 C_ON_SURF      = _col("ON_SURFACE", "#e8e8e8")
 C_OUT_VAR      = _col("OUTLINE_VARIANT", _col("OUTLINE","#ccc"))
 BG_APP         = _col("SURFACE", "#f7f7f7")
+C_WARN         = _col("ERROR", "#c62828")
+
+# A28: всё, что зависит от темы, — в одном месте. Раньше белый ползунок
+# переключателя и цвет подсказки превью были захардкожены в пяти местах и при
+# смене темы не пересчитывались.
+PALETTES = {
+    "light": {"preview_bg":"#f7f7f7", "preview_hint":"#6b6b6b",
+              "thumb":"#ffffff", "preview_dark_bg":"#000000"},
+    "dark":  {"preview_bg":"#e8e8e8", "preview_hint":"#c8c8d8",
+              "thumb":"#ffffff", "preview_dark_bg":"#000000"},
+}
 
 def _run_thread(page, fn):
     try:
@@ -499,6 +514,13 @@ OUTPUT_FORMATS = [
     ("bmp","BMP",False),("pdf","PDF",False),("avif","AVIF",False),
 ]
 OUTPUT_REQUIRED_LIB = {"avif":("pillow_avif","pillow-avif-plugin")}
+# Входные расширения, которым нужна отдельная библиотека (A26).
+INPUT_EXT_LIB = {
+    ".pdf":("fitz","pymupdf"),
+    ".ai":("fitz","pymupdf"),
+    ".heic":("pillow_heif","pillow-heif"),
+    ".heif":("pillow_heif","pillow-heif"),
+}
 
 # ============================================================================
 #  НАСТРОЙКИ ПО УМОЛЧАНИЮ
@@ -516,21 +538,29 @@ DEFAULT_SETTINGS = {
     "sec_open_formats":True,"sec_open_articles":True,
     "sec_open_filters":True,"sec_open_stats":True,
     "show_tooltips":True,
+    # Изменение имён при сохранении (по умолчанию ВЫКЛЮЧЕНО — файлы
+    # перезаписываются под оригинальными именами).
+    "rename_enabled":False,"name_prefix":"","name_suffix":"",
     **{f"fmt_{fid}":d for fid,_,d in OUTPUT_FORMATS},
 }
 
 def load_settings():
-    # Автомиграция со старых файлов настроек.
-    if not SETTINGS_FILE.exists():
-        for legacy in _LEGACY_SETTINGS_FILES:
-            try:
-                if legacy.exists():
-                    SETTINGS_FILE.write_text(
-                        legacy.read_text(encoding="utf-8"),
-                        encoding="utf-8")
-                    break
-            except Exception:
-                continue
+    # Автомиграция со старых файлов настроек (включая ~/.pixforge_settings.json).
+    try:
+        if not SETTINGS_FILE.exists():
+            for legacy in _LEGACY_SETTINGS_FILES:
+                try:
+                    if legacy.exists():
+                        DATA_DIR.mkdir(parents=True, exist_ok=True)
+                        SETTINGS_FILE.write_text(
+                            legacy.read_text(encoding="utf-8"),
+                            encoding="utf-8")
+                        _log_text(f"настройки перенесены из {legacy} в {SETTINGS_FILE}")
+                        break
+                except Exception:
+                    continue
+    except Exception:
+        pass
     try:
         d = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         s = DEFAULT_SETTINGS.copy()
@@ -540,10 +570,16 @@ def load_settings():
         return DEFAULT_SETTINGS.copy()
 
 def save_settings(s):
+    """Сохранить настройки. Ошибка не гасится молча — она попадает в лог (A30)."""
     try:
-        SETTINGS_FILE.write_text(json.dumps(s,ensure_ascii=False,indent=2),encoding="utf-8")
-    except Exception:
-        pass
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = SETTINGS_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(SETTINGS_FILE))
+        return True
+    except Exception as ex:
+        _log_exc(type(ex), ex, ex.__traceback__)
+        return False
 
 # ============================================================================
 #  ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
@@ -559,7 +595,26 @@ def app_dir():
         return Path(sys.executable).parent
     return Path(__file__).parent
 
+def default_report_dir():
+    """Папка отчётов по умолчанию: %LOCALAPPDATA%\\PixForge\\отчет (A15).
+
+    Раньше отчёты писались в `отчет\\` рядом со скриптом: если программа лежит
+    в Program Files или в read-only сетевой папке, `mkdir` падал, папка
+    подменялась на текущую, а исключение гасилось в `_finish`.
+    """
+    try:
+        base = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA")
+    except Exception:
+        base = None
+    root = Path(base) if base else Path.home()
+    return root / APP_NAME / "отчет"
+
 def scan_files(root, exts, progress_cb=None, cancel_check=None):
+    """Рекурсивный обход папки. Возвращает (пути, метаданные).
+
+    В метаданных сохраняются `st_dev`/`st_ino`: по ним потом делается
+    дедупликация без `Path.resolve()` на каждый файл (A14).
+    """
     paths, meta, stack, n = [], {}, [root], 0
     while stack:
         if cancel_check and cancel_check():
@@ -576,9 +631,11 @@ def scan_files(root, exts, progress_cb=None, cancel_check=None):
                                 p = Path(e.path)
                                 try:
                                     st = e.stat(follow_symlinks=False)
-                                    meta[p] = {"mtime":st.st_mtime,"ctime":st.st_ctime}
+                                    meta[p] = {"mtime":st.st_mtime,"ctime":st.st_ctime,
+                                               "dev":st.st_dev,"ino":st.st_ino}
                                 except OSError:
-                                    meta[p] = {"mtime":0.0,"ctime":0.0}
+                                    meta[p] = {"mtime":0.0,"ctime":0.0,
+                                               "dev":0,"ino":0}
                                 paths.append(p)
                     except OSError:
                         continue
@@ -683,26 +740,87 @@ def _wildcard(pat):
         return pat.lower()
     return f"*{pat.lower()}*"
 
+# Символы, недопустимые в именах файлов Windows (A17).
+_BAD_NAME_CHARS = '<>:"/\\|?*\0'
+_RESERVED_NAMES = ({"CON","PRN","AUX","NUL"} |
+                   {f"COM{i}" for i in range(1,10)} |
+                   {f"LPT{i}" for i in range(1,10)})
+
+def _sanitize_name(stem):
+    """Привести основу имени выходного файла к допустимой в Windows (A17).
+
+    Раньше имена не проверялись: символы `:`/`*`/`?` в имени исходника
+    (например, с сетевого диска) роняли запись с OSError.
+    """
+    s = "".join("_" if (ch in _BAD_NAME_CHARS or ord(ch) < 32) else ch
+                for ch in str(stem))
+    s = s.strip().rstrip(". ")
+    if not s:
+        return "file"
+    if s.split(".")[0].upper() in _RESERVED_NAMES:
+        s = f"_{s}"
+    return s[:150]
+
+def _has_control_chars(text):
+    """True, если в тексте есть управляющие символы (признак «не той» кодировки)."""
+    for ch in text:
+        if ch in "\t\r\n":
+            continue
+        try:
+            if unicodedata.category(ch) in ("Cc","Cn","Co"):
+                return True
+        except Exception:
+            continue
+    return False
+
 # ============================================================================
 #  ЧТЕНИЕ СПИСКОВ ИЗ ФАЙЛОВ
 # ============================================================================
+def _cell_to_text(value):
+    """Значение ячейки Excel → строка без артефактов float (A5).
+
+    `openpyxl` отдаёт число как float: `str(12345.0)` = «12345.0», и артикул
+    никогда не совпадал с именем файла `12345.psd`. Штрихкоды превращались
+    в «1.23456789012e+11». Даты выводим в привычном ДД.ММ.ГГГГ.
+    """
+    if isinstance(value, bool):
+        return "да" if value else "нет"
+    if isinstance(value, float):
+        if value.is_integer():
+            return str(int(value))
+        return repr(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, datetime.datetime):
+        return value.strftime("%d.%m.%Y")
+    if isinstance(value, datetime.date):
+        return value.strftime("%d.%m.%Y")
+    if isinstance(value, datetime.time):
+        return value.strftime("%H:%M")
+    return str(value).strip()
+
 def read_xlsx(path):
     try:
         from openpyxl import load_workbook
     except ImportError:
         raise RuntimeError("Нужен openpyxl")
     wb = load_workbook(filename=str(path),read_only=True,data_only=True)
-    ws = wb.active
     cols = {}
-    for row in ws.iter_rows(values_only=False):
-        for c in row:
-            if c.value is None:
-                continue
-            v = str(c.value).strip()
-            if not v:
-                continue
-            cols.setdefault(c.column_letter,[]).append(v)
-    wb.close()
+    try:
+        ws = wb.active
+        for row in ws.iter_rows(values_only=False):
+            for c in row:
+                if c.value is None:
+                    continue
+                v = _cell_to_text(c.value).strip()
+                if not v:
+                    continue
+                cols.setdefault(c.column_letter,[]).append(v)
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
     o = sorted(cols.keys(),key=lambda x:(len(x),x))
     return o,{k:cols[k] for k in o}
 
@@ -872,10 +990,11 @@ class ThemeToggle(ft.Container):
         self._track_h = 26
         self._thumb_size = 20
         self._pad = 3
+        self._thumb_bg = kwargs.pop("thumb_color", None) or "#ffffff"
         self._thumb = ft.Container(
             width=self._thumb_size, height=self._thumb_size,
             border_radius=self._thumb_size // 2,
-            bgcolor=ft.Colors.WHITE,
+            bgcolor=self._thumb_bg,
             left=self._pad if not self.value else (self._track_w - self._thumb_size - self._pad),
             top=self._pad,
         )
@@ -888,12 +1007,30 @@ class ThemeToggle(ft.Container):
         )
         super().__init__(content=self._track, **kwargs)
 
+    def set_colors(self, thumb=None, track_off=None):
+        """Перекрасить переключатель при смене темы (A28)."""
+        if thumb:
+            self._thumb_bg = thumb
+        if track_off:
+            self._track_off = track_off
+        try:
+            self._thumb.bgcolor = self._thumb_bg
+            self._track.bgcolor = ft.Colors.PRIMARY if self.value else getattr(self, "_track_off", None) or C_SURF_HIGHEST
+            self._thumb.update()
+            self._track.update()
+        except Exception:
+            pass
+
+    def set_thumb_color(self, color):
+        """Обратная совместимость с _apply_palette()."""
+        self.set_colors(thumb=color)
+
     def _toggle(self, e):
         self.value = not self.value
         new_left = self._pad if not self.value else (self._track_w - self._thumb_size - self._pad)
         try:
             self._thumb.left = new_left
-            self._track.bgcolor = ft.Colors.PRIMARY if self.value else C_SURF_HIGHEST
+            self._track.bgcolor = ft.Colors.PRIMARY if self.value else getattr(self, "_track_off", None) or C_SURF_HIGHEST
             self._thumb.update()
             self._track.update()
         except Exception:
@@ -929,15 +1066,21 @@ class ConverterApp:
         self._apply_theme(self.settings.get("theme","system"))
 
         self.picker = ft.FilePicker()
+        # Flet 1.x: FilePicker — сервис страницы (page.services). Ветки для
+        # page.overlay из Flet 0.x удалены (A23), но регистрация не критична.
+        registered = False
         for attr in ("services","overlay"):
-            lst = getattr(page,attr,None)
+            lst = getattr(page, attr, None)
             if lst is None:
                 continue
             try:
                 lst.append(self.picker)
+                registered = True
                 break
             except Exception:
                 continue
+        if not registered:
+            _log_text("FilePicker не удалось зарегистрировать на странице", "WARN")
 
         self.files = []
         self.idx = 0
@@ -945,6 +1088,7 @@ class ConverterApp:
         self.skipped = 0
         self.errors = 0
         self.full_image = None
+        self.full_image_path = None
         self.current_folder = None
         self.all_found_count = 0
         self.all_after_folder_filter = 0
@@ -957,7 +1101,15 @@ class ConverterApp:
         self._scan_should_stop = False
         self._scanning = False
         self._left_panel_width = self.settings.get("left_panel_width",520)
-        self._input_exts = set(self.settings.get("input_exts",INPUT_PRESETS["Только PSD"]))
+        # A26: входные форматы, для которых нет библиотеки, отключаем сразу —
+        # иначе каждый такой файл падал при чтении уже в процессе обработки.
+        _exts_raw = [str(x).lower() for x in
+                     self.settings.get("input_exts", INPUT_PRESETS["Только PSD"])]
+        _exts_ok, _exts_missing = self._exts_available(_exts_raw)
+        if _exts_missing:
+            _log_text("входные форматы без библиотек отключены: "
+                      + ", ".join(_exts_missing), "WARN")
+        self._input_exts = set(_exts_ok) or set(INPUT_PRESETS["Только PSD"])
         self.out_vars = {fid:self.settings.get(f"fmt_{fid}",d) for fid,_,d in OUTPUT_FORMATS}
         self._debounce_timer = None
         self._sash_start_w = 520
@@ -971,10 +1123,14 @@ class ConverterApp:
         self._resize_timer = None
         self._resize_event_width = None
         self._last_applied_width = None
-        self._watcher_stop = False
+        self._save_timer = None
+        # A3: пока идёт «Да для всех», ручные Y/N/A/F5 игнорируются.
+        self.batch_mode = False
         self._active_dialog = None
         self._tooltip_targets = []
         self._top_row_alignment = None
+        # A28: палитра одним словарём, пересчитывается при смене темы.
+        self.palette = {}
 
         self._build_ui()
         try:
@@ -992,8 +1148,7 @@ class ConverterApp:
 
         win_w = self._read_page_width_safe()
         self._apply_width(win_w, force=True)
-
-        threading.Thread(target=self._width_watcher, daemon=True).start()
+        self._apply_palette()
 
     # ---------- ЧТЕНИЕ ШИРИНЫ СТРАНИЦЫ ----------
     def _read_page_width_safe(self):
@@ -1090,16 +1245,18 @@ class ConverterApp:
         except Exception:
             pass
 
-    def _width_watcher(self):
-        while not self._watcher_stop:
-            time.sleep(0.4)
-            try:
-                w = self._read_page_width_safe()
-                self._apply_width(w)
-            except Exception:
-                pass
+    # A21: вечный `_width_watcher` (опрос ширины каждые 0.4 с) удалён.
+    # Остался `page.on_resize` (`_on_resize` → `_apply_width`), который клиент
+    # присылает при изменении размера окна. Раньше фоновый поток жил до выхода
+    # процесса и будил UI даже после закрытия окна.
 
     def _apply_theme(self, mode):
+        """Сменить тему и пересчитать палитру (A28).
+
+        Раньше цвета были размазаны по коду (белый ползунок переключателя,
+        `#c8c8d8` у подсказки превью, «светлый/тёмный» фон) и при смене темы
+        не пересчитывались.
+        """
         try:
             if mode == "dark":
                 self.page.theme_mode = ft.ThemeMode.DARK
@@ -1109,6 +1266,35 @@ class ConverterApp:
                 self.page.theme_mode = ft.ThemeMode.SYSTEM
         except Exception:
             pass
+        self.palette = PALETTES.get(self._resolve_theme_mode(), PALETTES["light"])
+        self._apply_palette()
+
+    def _resolve_theme_mode(self):
+        """Какая палитра реально активна: light/dark (system → по платформе)."""
+        mode = str(self.settings.get("theme", "system")).lower()
+        if mode in ("light", "dark"):
+            return mode
+        try:
+            pb = str(getattr(self.page, "platform_brightness", "") or "").lower()
+            if "dark" in pb:
+                return "dark"
+            if "light" in pb:
+                return "light"
+        except Exception:
+            pass
+        return "light"
+
+    def _apply_palette(self):
+        """Перерисовать всё, что зависит от палитры (A28)."""
+        pal = self.palette or PALETTES["light"]
+        try:
+            sw = getattr(self, "dark_switch", None)
+            if sw is not None:
+                sw.set_thumb_color(pal["thumb"])
+        except Exception:
+            pass
+        if hasattr(self, "preview_container"):
+            self._apply_preview_bg()
 
     def _on_theme_change(self, e):
         v = _ev(e, "system")
@@ -1124,43 +1310,104 @@ class ConverterApp:
             pass
 
     def _snack(self, msg):
+        """Показать всплывающее сообщение (единственный путь — show_dialog).
+
+        Фолбэк `page.overlay` из Flet 0.x удалён (A23): в Flet 1.x его нет, и
+        ветка могла только молча падать. Показ идёт в UI-цикле (A20), поэтому
+        `_snack` безопасно вызывать из фоновых потоков. Если показать не
+        удалось — сообщение уходит в лог, а не в несуществующую консоль (A19).
+        """
         try:
             sb = ft.SnackBar(ft.Text(msg), duration=4000)
-            if sb not in self.page.overlay:
-                self.page.overlay.append(sb)
-            sb.open = True
-            self.page.update()
-        except Exception:
-            print(msg)
+        except Exception as ex:
+            _log_exc(type(ex), ex, ex.__traceback__)
+            _log_text(msg, "SNACK")
+            return
+
+        def show_it():
+            show = getattr(self.page, "show_dialog", None)
+            if show is None:
+                _log_text(msg, "SNACK")
+                return
+            try:
+                show(sb)
+            except Exception as ex:
+                _log_exc(type(ex), ex, ex.__traceback__)
+                _log_text(msg, "SNACK")
+        self._ui(show_it)
 
     def _open_dlg(self, dlg):
+        """Открыть диалог: page.show_dialog (Flet 1.x), один путь (A23).
+
+        Показ планируется в UI-цикле — диалоги часто создаются из фоновых
+        потоков (выбор столбца, папки, Google Sheets) — A20.
+        """
         self._active_dialog = dlg
-        try:
-            self.page.run_task(self.page.open, dlg)
-            return
-        except Exception:
-            pass
-        try:
-            if dlg not in self.page.overlay:
-                self.page.overlay.append(dlg)
-            dlg.open = True
-            self.page.update()
-        except Exception:
-            pass
+
+        def show_it():
+            show = getattr(self.page, "show_dialog", None)
+            if show is not None:
+                try:
+                    show(dlg)
+                    return
+                except Exception as ex:
+                    _log_exc(type(ex), ex, ex.__traceback__)
+            try:
+                dlg.open = True
+                self.page.update()
+            except Exception as ex:
+                _log_exc(type(ex), ex, ex.__traceback__)
+        self._ui(show_it)
 
     def _close_dlg(self, dlg):
-        if self._active_dialog is dlg:
-            self._active_dialog = None
-        try:
-            self.page.run_task(self.page.close, dlg)
+        """Закрыть именно переданный диалог, а не верхний в стеке (A12).
+
+        `pop_dialog()` снимает последний диалог стека: если открыто два
+        («Google Sheets» и поверх него «Выбор столбца»), закрытие нижнего
+        снимало верхний.
+        """
+        if dlg is None:
             return
-        except Exception:
-            pass
+        was_active = self._active_dialog is dlg
+        if was_active:
+            self._active_dialog = None
+        pop = getattr(self.page, "pop_dialog", None)
+        if pop is not None and was_active:
+            try:
+                pop()
+                return
+            except Exception as ex:
+                _log_exc(type(ex), ex, ex.__traceback__)
         try:
             dlg.open = False
             self.page.update()
-        except Exception:
-            pass
+        except Exception as ex:
+            _log_exc(type(ex), ex, ex.__traceback__)
+
+    # ---------- ОБНОВЛЕНИЕ UI ИЗ ФОНОВЫХ ПОТОКОВ (A20) ----------
+    def _ui(self, fn):
+        """Выполнить fn в UI-цикле Flet.
+
+        В Flet контролы можно менять только из UI-потока, а почти вся работа
+        (чтение превью, сканирование, «Да для всех») идёт в фоновых потоках.
+        Раньше обновления шли напрямую — гонки давали «пропавшие» изменения.
+        """
+        async def _wrapper():
+            try:
+                fn()
+            except Exception as ex:
+                _log_exc(type(ex), ex, ex.__traceback__)
+        run_task = getattr(self.page, "run_task", None)
+        if run_task is not None:
+            try:
+                run_task(_wrapper)
+                return
+            except Exception as ex:
+                _log_exc(type(ex), ex, ex.__traceback__)
+        try:
+            fn()
+        except Exception as ex:
+            _log_exc(type(ex), ex, ex.__traceback__)
 
     def _card(self,*ctrls,spacing=GAP,pad=PAD):
         return ft.Container(content=ft.Column(list(ctrls),spacing=spacing,tight=True),
@@ -1255,6 +1502,11 @@ class ConverterApp:
             (self.btn_help,            "Открыть справку"),
             (self.btn_about,           "О программе"),
             (self.overwrite_dd,        "Что делать, если выходной файл уже существует"),
+            (self.rename_cb,           "Добавлять префикс/суффикс к именам сохраняемых файлов"),
+            (self.prefix_field,        f"Префикс: добавляется в начало имени "
+                                       f"(например, {NAME_PLACEHOLDER_PREFIX})"),
+            (self.suffix_field,        f"Суффикс: добавляется в конец имени перед "
+                                       f"расширением (например, {NAME_PLACEHOLDER_SUFFIX})"),
             (self.match_dd,            "Как сравнивать артикулы с именами файлов"),
             (self.btn_from_file,       "Загрузить список артикулов из файла"),
             (self.btn_from_gsheet,     "Загрузить артикулы из Google Sheets"),
@@ -1355,7 +1607,11 @@ class ConverterApp:
             "   • Отметьте форматы вывода: PNG (прозрачный/белый), JPG, WEBP,\n"
             "     TIFF, BMP, PDF, AVIF. Можно выбрать несколько одновременно.\n"
             "   • Определите поведение, если файл уже существует:\n"
-            "     перезаписывать или пропускать.\n\n"
+            "     перезаписывать или пропускать.\n"
+            "   • «Изменять имена файлов при сохранении» — по умолчанию ВЫКЛЮЧЕНО.\n"
+            "     Если включить, к имени добавляются префикс и суффикс:\n"
+            "     render.png  →  web_render_ps.png. По умолчанию имена не меняются\n"
+            "     и файл сохраняется рядом с исходником под своим именем.\n\n"
             "3. ФИЛЬТРЫ (необязательно)\n"
             "   • Поиск по артикулам:\n"
             "     – «Совпадение»: полное (имя файла = артикул) или частичное.\n"
@@ -1369,10 +1625,12 @@ class ConverterApp:
             "   • Нажмите «СТАРТ» (F5) — начнётся обработка по очереди.\n"
             "   • Управление: Y / → — сохранить, N / ← — пропустить,\n"
             "     A — сохранить все оставшиеся, Esc — завершить и показать итог.\n"
-            "   • После последнего файла отчёт НЕ появляется автоматически.\n"
-            "     Нажмите «Стоп / Итог» (Esc), чтобы увидеть итоги.\n\n"
+            "   • После последнего файла итоги показываются автоматически.\n"
+            "     «Стоп / Итог» (Esc) завершает обработку досрочно.\n\n"
             "5. ОТЧЁТЫ\n"
-            "   • Галочка «Сохранять отчёт» создаёт TXT-отчёт при нажатии «Стоп».\n\n"
+            "   • Галочка «Сохранять отчёт» создаёт TXT-отчёт при завершении.\n"
+            "   • Папка по умолчанию: %LOCALAPPDATA%\\PixForge\\отчет\n"
+            "     (меняется в разделе «Статистика и отчёты»).\n\n"
             "ОБЩИЕ НАСТРОЙКИ\n"
             "────────────────────────────────────────────────────\n"
             "   Кнопка «Настройки» открывает диалог с выбором темы\n"
@@ -1556,7 +1814,7 @@ class ConverterApp:
         if self.settings.get("last_folder"):
             p = Path(self.settings["last_folder"])
             if p.is_dir():
-                self.current_folder = p
+                self.current_folder = self._resolve_folder(p)
 
         self.btn_choose_folder = ft.FilledButton(
             "Выбрать папку", icon=ft.Icons.FOLDER_OPEN,
@@ -1624,6 +1882,59 @@ class ConverterApp:
             options=[ft.dropdown.Option("Перезаписывать"),ft.dropdown.Option("Пропускать")],
             on_change=self._on_overwrite_change, expand=True)
 
+        # ---- Единственный блок «Изменять имена файлов при сохранении» ----
+        # (по умолчанию ВЫКЛЮЧЕНО). Чекбокс и поля префикса/суффикса живут
+        # в одном контейнере `self._name_block`: раньше это были два отдельных
+        # элемента формы, и включённая опция выглядела как второй такой же блок.
+        self.rename_cb = _cb(
+            label=NAME_BLOCK_LABEL,
+            value=bool(self.settings.get("rename_enabled", False)),
+            on_change=lambda e: self._on_rename_toggle(_ev(e)))
+        self.prefix_field = _tf(
+            value=self.settings.get("name_prefix",""),
+            hint_text=f"например, {NAME_PLACEHOLDER_PREFIX}",
+            on_change=lambda e: self._on_name_affix_change())
+        self.suffix_field = _tf(
+            value=self.settings.get("name_suffix",""),
+            hint_text=f"например, {NAME_PLACEHOLDER_SUFFIX}",
+            on_change=lambda e: self._on_name_affix_change())
+        # Подписи НАД полями. Два поля выглядели одинаково — теперь над левым
+        # написано «Префикс», над правым «Суффикс» (мелкий приглушённый текст).
+        self.prefix_label = ft.Text(NAME_PREFIX_LABEL, size=HINT_SIZE,
+                                     weight=LBL_WEIGHT, color=C_ON_VAR,
+                                     no_wrap=True)
+        self.suffix_label = ft.Text(NAME_SUFFIX_LABEL, size=HINT_SIZE,
+                                     weight=LBL_WEIGHT, color=C_ON_VAR,
+                                     no_wrap=True)
+        self.name_preview = ft.Text("", size=HINT_SIZE, color=C_ON_VAR,
+                                     italic=True, no_wrap=False)
+        self._affix_box = ft.Container(
+            content=ft.Column([
+                # Каждое поле — в своей колонке, ПОД своей подписью:
+                #   Префикс           Суффикс
+                #   [web_        ]    [_ps         ]
+                ft.Row([
+                    ft.Column([self.prefix_label, self.prefix_field],
+                              spacing=2, tight=True, expand=True,
+                              horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+                    ft.Column([self.suffix_label, self.suffix_field],
+                              spacing=2, tight=True, expand=True,
+                              horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+                ], spacing=GAP),
+                self.name_preview,
+            ], spacing=GAP_FIELD, tight=True),
+            visible=bool(self.settings.get("rename_enabled", False)),
+        )
+        # Один визуальный блок: чекбокс + (при включении) поля префикса и
+        # суффикса. В форму добавляется ТОЛЬКО он — второй копии нет.
+        self._name_block = ft.Container(
+            content=ft.Column([self.rename_cb, self._affix_box],
+                              spacing=GAP_FIELD, tight=True),
+            padding=_pad_only(left=8, right=8, top=6, bottom=6),
+            border_radius=10,
+            border=_border_all(1, C_OUT_VAR),
+        )
+
         formats_body = [
             ft.Row([self.preset_dd, self.btn_setup],
                    spacing=GAP, vertical_alignment=ft.CrossAxisAlignment.CENTER),
@@ -1633,7 +1944,22 @@ class ConverterApp:
             self.out_grid,
             self._spacer(),
             self._field("Если файл уже есть:", self.overwrite_dd),
+            self._spacer(),
+            self._name_block,
         ]
+        # Инвариант: блок имён в форме ровно один.
+        # Раньше `rename_cb` и
+        # `_affix_box` лежали в этом списке отдельно, и включённая опция
+        # выглядела как второй такой же блок. Если кто-то снова добавит их
+        # сюда поодиночке — сразу пишем предупреждение в лог, а не ловим
+        # это глазами на скриншоте.
+        _name_parts = [c for c in formats_body
+                       if c is self._name_block or c is self.rename_cb
+                       or c is self._affix_box]
+        if _name_parts != [self._name_block]:
+            _log_text("ВНИМАНИЕ: блок «Изменять имена файлов» в форме собран "
+                      f"неверно ({len(_name_parts)} элементов) — ожидался один "
+                      "_name_block", "WARN")
         self.sec_formats = Section("Форматы и поведение", formats_body,
                                     "sec_open_formats",self,
                                     initially_open=self.settings.get("sec_open_formats",True))
@@ -1755,7 +2081,10 @@ class ConverterApp:
                                   value=self.settings.get("save_stats",False),
                                   on_change=lambda e: self._on_save_stats(_ev(e)))
         self.report_dir_field = _tf(value=self.settings.get("report_dir",""),
-                                     on_change=self._on_report_dir_change, expand=True)
+                                     on_change=self._on_report_dir_change,
+                                     on_blur=self._commit_report_dir,
+                                     on_submit=self._commit_report_dir,
+                                     expand=True)
         self.report_hint = ft.Text(self._report_hint_text(), size=HINT_SIZE, color=C_ON_VAR,
                                      italic=True, no_wrap=False)
         self.btn_reset_report = ft.OutlinedButton(
@@ -1908,6 +2237,59 @@ class ConverterApp:
         )
         self.page.add(layout)
         self._apply_preview_bg()
+        # Самопроверка вёрстки: блок имён в дереве контролов ровно один.
+        self._verify_name_block(layout)
+
+    # ------- САМОПРОВЕРКА ВЁРСТКИ -------
+    def _walk_controls(self, root):
+        """Обойти дерево контролов от `root` (для _verify_name_block)."""
+        stack, seen = [root], set()
+        while stack:
+            ctrl = stack.pop()
+            if ctrl is None or id(ctrl) in seen:
+                continue
+            seen.add(id(ctrl))
+            yield ctrl
+            try:
+                kids = []
+                for attr in ("controls", "content", "actions"):
+                    value = getattr(ctrl, attr, None)
+                    if isinstance(value, (list, tuple)):
+                        kids.extend(value)
+                    elif value is not None:
+                        kids.append(value)
+                stack.extend(kids)
+            except Exception:
+                continue
+
+    def _verify_name_block(self, root):
+        """Самопроверка: блок «Изменять имена файлов» в дереве ровно один.
+
+        Это замена удалённому внешнему check_ui.py: считаем вхождения самого
+        чекбокса, полей префикса/суффикса, контейнера-рамки и подписи блока.
+        Если кто-то снова добавит чекбокс или поля отдельным элементом формы
+        (исторически это давало «два блока»), в pixforge_error.log появится
+        WARN — сразу, а не после разбора скриншота.
+        """
+        try:
+            counts = {"checkbox": 0, "affix": 0, "block": 0, "label": 0}
+            for ctrl in self._walk_controls(root):
+                if ctrl is self.rename_cb:
+                    counts["checkbox"] += 1
+                if ctrl is self._affix_box:
+                    counts["affix"] += 1
+                if ctrl is self._name_block:
+                    counts["block"] += 1
+                if getattr(ctrl, "label", None) == NAME_BLOCK_LABEL:
+                    counts["label"] += 1
+            self.name_block_counts = counts
+            if [v for v in counts.values() if v != 1]:
+                _log_text("ВНИМАНИЕ: блок «Изменять имена файлов при сохранении» "
+                          f"в дереве контролов не один: {counts} "
+                          "(ожидалось по 1). Чекбокс или поля снова добавлены "
+                          "в форму отдельно от _name_block.", "WARN")
+        except Exception as ex:
+            _log_text(f"самопроверка вёрстки не выполнена: {ex}", "WARN")
 
     # ------- АДАПТИВНОСТЬ ЛЕВОЙ ПАНЕЛИ -------
     def _set_out_cols(self, cols):
@@ -2309,16 +2691,52 @@ class ConverterApp:
             pass
 
     def _exts_summary(self):
+        """Короткая подпись под селектором форматов (A27).
+
+        Раньше здесь было «Выбрано: 15 — Photoshop, TIFF, TGA, BMP, WebP…»:
+        обрезанная подсказка не давала понять, что реально включено. Теперь
+        число форматов, а полный список — в тултипе.
+        """
+        n = len(self._input_exts)
+        if not n:
+            return "Не выбран ни один входной формат ⚠"
+        return f"Выбрано форматов: {n}"
+
+    def _exts_full_list(self):
+        """Полный список выбранных расширений (для тултипа)."""
         labels, seen = [], set()
         for ext in sorted(self._input_exts):
             g = INPUT_EXT_INFO.get(ext)
             if g and g not in seen:
-                labels.append(g)
+                labels.append(f"{ext} {g}")
                 seen.add(g)
             elif not g:
                 labels.append(ext)
-        n = len(self._input_exts)
-        return f"Выбрано: {n} — {', '.join(labels[:5])}{'…' if len(labels)>5 else ''}"
+        return ", ".join(labels) if labels else "—"
+
+    def _refresh_exts_summary(self):
+        """Обновить подпись и тултип списка входных форматов (A27)."""
+        try:
+            self.exts_summary.value = self._exts_summary()
+            self.exts_summary.tooltip = self._exts_full_list()
+            self.exts_summary.update()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _exts_available(exts):
+        """Разделить расширения на «есть библиотека» и «нет» (A26).
+
+        Возвращает (доступные, [описание отсутствующих]).
+        """
+        out, missing = [], []
+        for ext in exts:
+            lib = INPUT_EXT_LIB.get(str(ext).lower())
+            if lib and not _is_installed(lib[0]):
+                missing.append(f"{ext} ({lib[1]})")
+                continue
+            out.append(str(ext).lower())
+        return out, missing
 
     def _current_preset(self):
         cur = sorted(self._input_exts)
@@ -2329,12 +2747,14 @@ class ConverterApp:
 
     def _report_hint_text(self):
         d = self.settings.get("report_dir","").strip()
-        return f"Сохраняется в: {d}" if d else f"По умолчанию: {app_dir()/'отчет'}"
+        return f"Сохраняется в: {d}" if d else f"По умолчанию: {default_report_dir()}"
 
     def _refresh_section_summaries(self):
         try:
             fmts = [l for fid,l,_ in OUTPUT_FORMATS if self.out_vars.get(fid)]
             ow = "перезапись" if self.settings.get("overwrite_mode") == "overwrite" else "пропуск"
+            if self.settings.get("rename_enabled"):
+                ow += f" · имена: {self._affixed_stem('*')}"
             if not fmts:
                 self.sec_formats.set_summary("форматы не выбраны ⚠")
             else:
@@ -2359,9 +2779,29 @@ class ConverterApp:
         except Exception:
             pass
         try:
+            self._refresh_exts_summary()
+        except Exception:
+            pass
+        try:
+            self._update_name_preview()
+        except Exception:
+            pass
+        try:
+            self._refresh_start_state()
+        except Exception:
+            pass
+        try:
             self.page.update()
         except Exception:
             pass
+
+    @staticmethod
+    def _resolve_folder(p):
+        """Корень папки разрешаем один раз (A6/A14), а не для каждого файла."""
+        try:
+            return Path(p).resolve()
+        except Exception:
+            return Path(p)
 
     def _commit_typed_path(self, e=None):
         if self._scanning:
@@ -2369,10 +2809,10 @@ class ConverterApp:
         raw = (self.folder_path.value or "").strip().strip('"').strip("'")
         if not raw:
             return
-        p = Path(raw)
+        p = Path(raw).expanduser()
         if p.is_dir():
-            self.current_folder = p
-            self.settings["last_folder"] = str(p)
+            self.current_folder = self._resolve_folder(p)
+            self.settings["last_folder"] = str(self.current_folder)
             save_settings(self.settings)
             self._file_cache = None
             self._start_work(None)
@@ -2399,10 +2839,15 @@ class ConverterApp:
             return
         lst = INPUT_PRESETS.get(name)
         if lst:
-            self._input_exts = {x.lower() for x in lst}
+            # A26: не включаем форматы, для которых нет библиотеки.
+            ok_exts, missing = self._exts_available([x.lower() for x in lst])
+            if missing:
+                self._snack("Пропущены форматы без библиотек: " + ", ".join(missing)
+                            + f"  ·  установите через {LAUNCHER_NAME}")
+            self._input_exts = set(ok_exts)
             self.settings["input_exts"] = sorted(self._input_exts)
             save_settings(self.settings)
-            self.exts_summary.value = self._exts_summary()
+            self._refresh_exts_summary()
             self._file_cache = None
             self._refresh_section_summaries()
             self._schedule_rebuild()
@@ -2426,7 +2871,13 @@ class ConverterApp:
         ext_list = list(INPUT_EXT_INFO.keys())
         cbs = []
         for ext,label in INPUT_EXT_INFO.items():
-            cb = _cb(label=f"{ext}   {label}", value=ext in self._input_exts)
+            lib = INPUT_EXT_LIB.get(ext)
+            unavailable = bool(lib) and not _is_installed(lib[0])
+            text = f"{ext}   {label}"
+            if unavailable:
+                text += f"   — нет библиотеки {lib[1]}"
+            cb = _cb(label=text, value=(ext in self._input_exts) and not unavailable,
+                     disabled=unavailable)
             cbs.append(cb)
 
         state = {"chips_row": None}
@@ -2462,10 +2913,16 @@ class ConverterApp:
             if not new:
                 self._snack("Не выбрано ни одного расширения")
                 return
-            self._input_exts = new
-            self.settings["input_exts"] = sorted(new)
+            ok_exts, missing = self._exts_available(sorted(new))
+            if missing:
+                self._snack("Пропущены форматы без библиотек: " + ", ".join(missing))
+            if not ok_exts:
+                self._snack("Не выбрано ни одного доступного расширения")
+                return
+            self._input_exts = set(ok_exts)
+            self.settings["input_exts"] = sorted(self._input_exts)
             save_settings(self.settings)
-            self.exts_summary.value = self._exts_summary()
+            self._refresh_exts_summary()
             self._file_cache = None
             self.preset_dd.value = self._current_preset()
             self._close_dlg(dlg)
@@ -2516,6 +2973,16 @@ class ConverterApp:
         self.settings[f"fmt_{fid}"] = bool(value)
         save_settings(self.settings)
         self._refresh_section_summaries()
+        self._refresh_start_state()
+
+    def _refresh_start_state(self):
+        """A7: кнопка СТАРТ активна только когда выбран хотя бы один формат."""
+        has_fmt = bool(self._format_names())
+        try:
+            self.start_btn.disabled = not has_fmt
+            self.start_btn.update()
+        except Exception:
+            pass
 
     def _on_overwrite_change(self, e):
         v = _ev(e,"")
@@ -2524,9 +2991,99 @@ class ConverterApp:
         self._refresh_section_summaries()
         self._refresh_status_hint()
 
+    # ---------- ИМЕНА ВЫХОДНЫХ ФАЙЛОВ: ПРЕФИКС / СУФФИКС ----------
+    def _affixed_stem(self, stem):
+        """Основа имени выходного файла с учётом новой опции.
+
+        Опция ВЫКЛЮЧЕНА (по умолчанию) — имя не меняется, файл сохраняется
+        рядом с исходником и может быть перезаписан.
+        Опция ВКЛЮЧЕНА — к имени добавляется префикс в начало и суффикс в конец
+        (перед расширением): `render.png` → `web_render_ps.png`.
+        """
+        stem = str(stem)
+        if self.settings.get("rename_enabled"):
+            stem = (f"{self.settings.get('name_prefix','')}"
+                    f"{stem}{self.settings.get('name_suffix','')}")
+        return _sanitize_name(stem)
+
+    def _on_rename_toggle(self, value):
+        self.settings["rename_enabled"] = bool(value)
+        save_settings(self.settings)
+        try:
+            self._affix_box.visible = bool(value)
+            self._affix_box.update()
+        except Exception:
+            pass
+        self._update_name_preview()
+        self._refresh_section_summaries()
+        self._refresh_status_hint()
+
+    def _on_name_affix_change(self):
+        self.settings["name_prefix"] = self.prefix_field.value or ""
+        self.settings["name_suffix"] = self.suffix_field.value or ""
+        self._schedule_save()                 # A24: не пишем файл на каждый символ
+        self._update_name_preview()
+        self._refresh_status_hint()
+
+    def _update_name_preview(self):
+        """Живой пример под полями префикса/суффикса.
+
+        Пример считается по тому, что реально введено в поля: если префикс
+        «web_», а суффикс «_ps», подсказка будет `render.png → web_render_ps.png`.
+        Пока поля пустые — показываем образец (`web_render_ps.png`), а не
+        бессмысленное `render.png → render.png`.
+        """
+        try:
+            if self.settings.get("rename_enabled"):
+                prefix = str(self.settings.get("name_prefix", "") or "")
+                suffix = str(self.settings.get("name_suffix", "") or "")
+                if not (prefix.strip() or suffix.strip()):
+                    self.name_preview.value = (
+                        f"Пример: {NAME_SAMPLE_STEM}.png  →  "
+                        f"{NAME_PLACEHOLDER_PREFIX}{NAME_SAMPLE_STEM}"
+                        f"{NAME_PLACEHOLDER_SUFFIX}.png — впишите префикс и/или суффикс. "
+                        "Пока оба поля пустые, имя не меняется.")
+                else:
+                    new = self._affixed_stem(NAME_SAMPLE_STEM)
+                    self.name_preview.value = (f"Пример: {NAME_SAMPLE_STEM}.png  →  {new}.png "
+                                               f"(а также {new}.jpg, {new}.webp …)")
+            else:
+                self.name_preview.value = ("Имена не меняются: результат сохраняется рядом "
+                                           "с исходником под своим именем.")
+            self.name_preview.update()
+        except Exception:
+            pass
+
+    def _schedule_save(self):
+        """Отложенное сохранение настроек — A24."""
+        if self._save_timer is not None:
+            try:
+                self._save_timer.cancel()
+            except Exception:
+                pass
+        self._save_timer = threading.Timer(0.6, self._save_now)
+        self._save_timer.daemon = True
+        self._save_timer.start()
+
+    def _save_now(self):
+        self._save_timer = None
+        save_settings(self.settings)
+
+    def _flush_save(self):
+        """Записать настройки немедленно (перед стартом и итогами)."""
+        pending = self._save_timer is not None
+        if pending:
+            try:
+                self._save_timer.cancel()
+            except Exception:
+                pass
+            self._save_timer = None
+        if pending:
+            save_settings(self.settings)
+
     def _on_articles_change(self, e):
         self.settings["articles"] = self.articles_text.value or ""
-        save_settings(self.settings)
+        self._schedule_save()
         self._refresh_section_summaries()
         self._schedule_rebuild()
 
@@ -2541,7 +3098,7 @@ class ConverterApp:
         self.settings["exclude_folders"] = self.exclude_text.value or ""
         self.settings["date_from"] = self.date_from_field.value or ""
         self.settings["date_to"] = self.date_to_field.value or ""
-        save_settings(self.settings)
+        self._schedule_save()                 # A24
         self._refresh_section_summaries()
         self._schedule_rebuild()
 
@@ -2566,9 +3123,52 @@ class ConverterApp:
         self._refresh_section_summaries()
 
     def _on_report_dir_change(self, e):
-        self.settings["report_dir"] = self.report_dir_field.value or ""
+        """Живое обновление подсказки; проверка пути — при уходе из поля (A25/A16)."""
+        self.settings["report_dir"] = (self.report_dir_field.value or "").strip()
+        self._schedule_save()
+        self._update_report_hint()
+
+    def _update_report_hint(self):
+        """Обновить И перерисовать подсказку (A25: раньше не было update())."""
+        try:
+            self.report_hint.value = self._report_hint_text()
+            self.report_hint.color = C_ON_VAR
+            self.report_hint.update()
+        except Exception:
+            pass
+
+    def _commit_report_dir(self, e=None):
+        """Проверить и создать папку отчётов при вводе (A16).
+
+        Раньше проверялась только папка с исходниками: можно было вписать
+        несуществующий путь, и это выяснялось при завершении обработки.
+        """
+        raw = (self.report_dir_field.value or "").strip().strip('"').strip("'")
+        if not raw:
+            self.settings["report_dir"] = ""
+            save_settings(self.settings)
+            self._update_report_hint()
+            return
+        try:
+            p = Path(raw).expanduser()
+            p.mkdir(parents=True, exist_ok=True)
+            if not p.is_dir():
+                raise OSError("это не папка")
+        except Exception as ex:
+            _log_text(f"папка отчётов недоступна: {raw} — {ex}", "WARN")
+            self._snack("Папка для отчётов недоступна — вернул значение по умолчанию.")
+            self.report_dir_field.value = ""
+            self.settings["report_dir"] = ""
+            save_settings(self.settings)
+            try:
+                self.report_dir_field.update()
+            except Exception:
+                pass
+            self._update_report_hint()
+            return
+        self.settings["report_dir"] = str(p)
         save_settings(self.settings)
-        self.report_hint.value = self._report_hint_text()
+        self._update_report_hint()
 
     def _on_preview_bg_change(self, e):
         self.settings["dark_preview"] = bool(self.dark_switch.value)
@@ -2576,18 +3176,19 @@ class ConverterApp:
         self._apply_preview_bg()
 
     def _apply_preview_bg(self):
+        """Фон превью и цвет подсказки берутся из палитры темы (A28)."""
+        pal = self.palette or PALETTES["light"]
         if self.settings.get("dark_preview"):
-            self.preview_bg = ft.Colors.BLACK
-            try:
-                self.preview_hint.color = "#c8c8d8"
-            except Exception:
-                pass
+            self.preview_bg = pal.get("preview_dark_bg", "#000000")
+            hint = pal.get("preview_hint", "#c8c8d8")
         else:
             self.preview_bg = C_SURF_HIGH
-            try:
-                self.preview_hint.color = C_ON_VAR
-            except Exception:
-                pass
+            hint = C_ON_VAR
+        try:
+            self.preview_hint.color = hint
+            self.preview_hint.update()
+        except Exception:
+            pass
         try:
             self.preview_container.bgcolor = self.preview_bg
             self.preview_container.update()
@@ -2602,9 +3203,9 @@ class ConverterApp:
             return
         if not path:
             return
-        self.current_folder = Path(path)
-        self.folder_path.value = path
-        self.settings["last_folder"] = path
+        self.current_folder = self._resolve_folder(path)
+        self.folder_path.value = str(self.current_folder)
+        self.settings["last_folder"] = str(self.current_folder)
         save_settings(self.settings)
         self._file_cache = None
         self._file_meta = {}
@@ -2662,49 +3263,72 @@ class ConverterApp:
             self._file_cache = None
             self._file_meta = {}
             return None
-        seen = set()
-        unique = []
-        um = {}
+        # A14: дедупликация по (st_dev, st_ino) из уже полученного stat вместо
+        # Path.resolve() на каждый файл. На сетевой папке resolve() — отдельный
+        # системный вызов на файл, а для путей длиннее MAX_PATH он падает.
+        seen, unique, um = set(), [], {}
         for p in paths:
-            try:
-                rp = p.resolve()
-            except OSError:
-                rp = p
-            if rp not in seen:
-                seen.add(rp)
-                unique.append(rp)
-                um[rp] = meta.get(p,{"mtime":0.0,"ctime":0.0})
+            m = meta.get(p) or {"mtime":0.0,"ctime":0.0,"dev":0,"ino":0}
+            key = (m.get("dev",0), m.get("ino",0))
+            if key == (0,0):
+                key = ("path", os.path.normcase(str(p)))
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(p)
+            um[p] = m
         unique.sort()
         self._file_cache = unique
         self._file_meta = um
         return unique
 
     def _matches_article(self, path, articles, mode):
+        """Сравнение артикула с именем файла (A5: casefold вместо lower)."""
         if not articles:
             return True
-        s = path.stem.lower()
+        s = path.stem.casefold()
         if mode == "exact":
-            return any(s == a.lower() for a in articles)
-        return any(a.lower() in s for a in articles)
+            return any(s == a.casefold() for a in articles)
+        return any(a.casefold() in s for a in articles)
 
     def _matches_folders(self, path, root):
+        """Фильтр по папкам: маска по относительному пути целиком и по частям (A6).
+
+        Раньше `fnmatch` применялся только к отдельным компонентам пути, поэтому
+        маска `Render/PSD*` не срабатывала никогда. При `ValueError` (файл вне
+        корня: junction, симлинк, другой диск) фильтр молча отключался — теперь
+        такой файл считается неподходящим, если фильтры вообще заданы.
+        """
+        inc_raw = parse_lines(self.settings.get("include_folders",""))
+        exc_raw = parse_lines(self.settings.get("exclude_folders",""))
+        if not inc_raw and not exc_raw:
+            return True
         try:
             rel = path.relative_to(root)
         except ValueError:
-            return True
+            try:
+                rel = Path(os.path.relpath(str(path), str(root)))
+            except Exception:
+                _log_text(f"фильтр папок: путь вне корня — {path}", "WARN")
+                return False
         parts = [p.lower() for p in rel.parts[:-1]]
-        inc = [_wildcard(p) for p in parse_lines(self.settings.get("include_folders",""))]
-        exc = [_wildcard(p) for p in parse_lines(self.settings.get("exclude_folders",""))]
+        rel_posix = rel.as_posix().lower()
+        inc = [_wildcard(p) for p in inc_raw]
+        exc = [_wildcard(p) for p in exc_raw]
+
+        def hit(pat):
+            if fnmatch.fnmatch(rel_posix, pat):
+                return True
+            return any(fnmatch.fnmatch(part, pat) for part in parts)
+
         for pat in exc:
-            for part in parts:
-                if fnmatch.fnmatch(part,pat):
-                    return False
+            if hit(pat):
+                return False
         if not inc:
             return True
         for pat in inc:
-            for part in parts:
-                if fnmatch.fnmatch(part,pat):
-                    return True
+            if hit(pat):
+                return True
         return False
 
     def _matches_date(self, path):
@@ -2807,57 +3431,54 @@ class ConverterApp:
             pass
 
     def _apply_filters_live(self):
+        """Пересобрать список по фильтрам (в фоне) и обновить UI (A20).
+
+        Раньше метод менял контролы прямо из фонового потока, а ошибку писал
+        через `print` — под pythonw.exe он уходил в пустоту (A19).
+        """
         try:
             folder = self.current_folder
             all_files = self._file_cache or []
-            self.all_found_count = len(all_files)
+            found = len(all_files)
             af = [p for p in all_files if self._matches_folders(p, folder)]
-            self.all_after_folder_filter = len(af)
+            n_folder = len(af)
             ad = [p for p in af if self._matches_date(p)]
-            self.all_after_date_filter = len(ad)
+            n_date = len(ad)
             arts = parse_lines(self.settings.get("articles",""))
             mode = self.settings.get("match_mode","partial")
             files = [p for p in ad if self._matches_article(p, arts, mode)]
             if not self.finished:
                 files = [p for p in files if p not in self.processed]
+        except Exception as ex:
+            _log_exc(type(ex), ex, ex.__traceback__)
+            return
+
+        def apply():
+            self.all_found_count = found
+            self.all_after_folder_filter = n_folder
+            self.all_after_date_filter = n_date
             self.files = files
             self.idx = 0
 
             if self.finished:
                 if files:
                     self._set_status(
-                        f"Найдено {len(files)} из {len(all_files)} файлов. Нажмите СТАРТ (F5).")
+                        f"Найдено {len(files)} из {found} файлов. Нажмите СТАРТ (F5).")
                     self._load_current()
                 else:
                     self._set_status(
-                        f"Найдено {len(all_files)} файлов, под фильтр ничего не подошло.")
-                    self.full_image = None
-                    self.preview_img.visible = False
-                    try:
-                        self.preview_img.src = ""
-                    except Exception:
-                        pass
-                    self.preview_hint_box.visible = True
-                    self.preview_hint.value = "Под фильтр ничего не подошло"
-                    self.name_text.value = ""
+                        f"Найдено {found} файлов, под фильтр ничего не подошло.")
+                    self._clear_preview("Под фильтр ничего не подошло")
                     self.counter_top.value = ""
-                    try:
-                        self.page.update()
-                    except Exception:
-                        pass
+                try:
+                    self.page.update()
+                except Exception:
+                    pass
                 return
 
             if not files:
-                self.full_image = None
-                self.preview_img.visible = False
-                try:
-                    self.preview_img.src = ""
-                except Exception:
-                    pass
-                self.preview_hint_box.visible = True
-                self.preview_hint.value = ("Все файлы отфильтрованы. "
-                                             "Нажмите «Стоп» (Esc) для завершения.")
-                self.name_text.value = ""
+                self._clear_preview("Все файлы отфильтрованы. "
+                                    "Нажмите «Стоп» (Esc) для завершения.")
                 self.counter_top.value = "0 / 0"
                 try:
                     self.btn_no.disabled = True
@@ -2872,8 +3493,20 @@ class ConverterApp:
                     pass
                 return
             self._load_current()
-        except Exception as ex:
-            print("live rebuild err:", ex)
+        self._ui(apply)
+
+    def _clear_preview(self, hint_text):
+        """Сбросить превью и показать подсказку (UI-поток)."""
+        self.full_image = None
+        self.full_image_path = None
+        self.preview_img.visible = False
+        try:
+            self.preview_img.src = ""
+        except Exception:
+            pass
+        self.preview_hint_box.visible = True
+        self.preview_hint.value = hint_text
+        self.name_text.value = ""
 
     def _scan_folders_dialog(self, e):
         folder = self.current_folder
@@ -3029,28 +3662,52 @@ class ConverterApp:
         if not files:
             return
         path = Path(files[0].path)
-        try:
-            if path.suffix.lower() in (".xlsx",".xlsm"):
-                lines = self._load_from_xlsx(path)
-            elif path.suffix.lower() == ".docx":
-                lines = self._clean_lines(read_docx(path))
-            else:
-                lines = self._clean_lines(self._read_text_file(path))
+
+        def job():
+            ext = path.suffix.lower()
+            if ext in (".xlsx",".xlsm"):
+                # Выбор столбца — отдельный неблокирующий диалог (A4).
+                self._load_from_xlsx(path)
+                return
+            try:
+                if ext == ".docx":
+                    lines = self._clean_lines(read_docx(path))
+                else:
+                    lines = self._clean_lines(self._read_text_file(path))
+            except Exception as ex:
+                self._snack(f"Ошибка: {ex}")
+                return
             if not lines:
                 self._snack("Не найдено артикулов.")
                 return
             self._apply_loaded_articles(lines, path.name)
-        except Exception as ex:
-            self._snack(f"Ошибка: {ex}")
+        _run_thread(self.page, job)
 
     @staticmethod
     def _read_text_file(p):
-        for enc in ("utf-8-sig","utf-8","cp1251","latin-1"):
+        """Прочитать текстовый список, определяя кодировку (A13).
+
+        `latin-1` удалён: он не бросает UnicodeDecodeError НИКОГДА, поэтому
+        проверка была бессмысленной, а utf-16/koi8-r молча превращались в
+        мусорные артикулы. Добавлено распознавание BOM и проверка на
+        управляющие символы после cp1251.
+        """
+        raw = p.read_bytes()
+        if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
             try:
-                return p.read_text(encoding=enc)
+                return raw.decode("utf-16")
+            except UnicodeDecodeError:
+                pass
+        for enc in ("utf-8-sig","utf-8","cp1251"):
+            try:
+                text = raw.decode(enc)
             except UnicodeDecodeError:
                 continue
-        raise ValueError("Кодировка не определена")
+            if enc == "cp1251" and _has_control_chars(text):
+                continue
+            return text
+        raise ValueError("Кодировка не распознана — сохраните список "
+                         "в UTF-8 или CP1251")
 
     @staticmethod
     def _clean_lines(raw):
@@ -3059,25 +3716,38 @@ class ConverterApp:
         return [str(x).strip().lstrip("\ufeff") for x in raw if str(x).strip()]
 
     def _load_from_xlsx(self, path):
+        """Прочитать столбец XLSX; выбор столбца — неблокирующий диалог (A4)."""
         try:
             order, data = read_xlsx(path)
         except RuntimeError as e:
             self._snack(str(e))
-            return []
+            return
         if not order:
-            return []
+            self._snack("В файле нет данных.")
+            return
         if len(order) == 1:
-            return data[order[0]]
-        chosen = self._ask_xlsx_column_dialog(order, data)
-        if not chosen:
-            return []
-        self.settings["last_xlsx_column"] = chosen
-        save_settings(self.settings)
-        return data[chosen]
+            self._apply_loaded_articles(data[order[0]], path.name)
+            return
 
-    def _ask_xlsx_column_dialog(self, order, data):
-        result = {"col":None}
-        event = threading.Event()
+        def apply(chosen):
+            if not chosen:
+                return
+            self.settings["last_xlsx_column"] = chosen
+            save_settings(self.settings)
+            lines = data.get(chosen, [])
+            if not lines:
+                self._snack("Столбец пуст.")
+                return
+            self._apply_loaded_articles(lines, f"{path.name} ({chosen})")
+        self._ask_xlsx_column_dialog(order, data, apply)
+
+    def _ask_xlsx_column_dialog(self, order, data, on_done):
+        """Выбор столбца — без `Event.wait(timeout=120)` (A4).
+
+        Раньше обработчик висел в UI-потоке Flet до 120 секунд: диалог
+        отрисовывался, но кнопки в нём не нажимались. Теперь результат
+        передаётся в функцию-продолжение `on_done`.
+        """
         default = self.settings.get("last_xlsx_column","")
         rows = []
         for col in order:
@@ -3095,15 +3765,19 @@ class ConverterApp:
                                               scroll=ft.ScrollMode.AUTO, height=400),
                             value=default if default in order else order[0])
 
+        def finish(chosen):
+            try:
+                on_done(chosen)
+            except Exception as ex:
+                _log_exc(type(ex), ex, ex.__traceback__)
+
         def ok(ev):
-            result["col"] = rg.value
             self._close_dlg(dlg)
-            event.set()
+            finish(rg.value)
 
         def cancel(ev):
-            result["col"] = None
             self._close_dlg(dlg)
-            event.set()
+            finish(None)
 
         dlg = ft.AlertDialog(
             modal=True,
@@ -3115,8 +3789,6 @@ class ConverterApp:
             actions=[ft.TextButton("Отмена", on_click=cancel),
                      ft.FilledButton("Загрузить", on_click=ok)])
         self._open_dlg(dlg)
-        event.wait(timeout=120)
-        return result["col"]
 
     def _apply_loaded_articles(self, lines, source):
         self.articles_text.value = "\n".join(lines)
@@ -3161,19 +3833,22 @@ class ConverterApp:
                 if not order:
                     self._snack("Нет данных.")
                     return
-                if len(order) == 1:
-                    chosen = order[0]
-                else:
-                    chosen = self._ask_xlsx_column_dialog(order, data)
+                def apply(chosen=None):
                     if not chosen:
                         return
-                self.settings["gsheet_column"] = chosen
-                save_settings(self.settings)
-                lines = data.get(chosen, [])
-                if not lines:
-                    self._snack("Столбец пуст.")
-                    return
-                self._apply_loaded_articles(lines, f"Sheets ({chosen})")
+                    self.settings["gsheet_column"] = chosen
+                    save_settings(self.settings)
+                    lines = data.get(chosen, [])
+                    if not lines:
+                        self._snack("Столбец пуст.")
+                        return
+                    self._apply_loaded_articles(lines, f"Sheets ({chosen})")
+
+                if len(order) == 1:
+                    apply(order[0])
+                else:
+                    # A4: диалог выбора столбца не блокирует UI-поток.
+                    self._ask_xlsx_column_dialog(order, data, apply)
             _run_thread(self.page, job)
 
         dlg = ft.AlertDialog(
@@ -3226,17 +3901,30 @@ class ConverterApp:
             pass
 
     def _report_dir(self):
+        """Папка отчётов: выбранная пользователем или %LOCALAPPDATA% (A15)."""
         c = self.settings.get("report_dir","").strip()
-        return Path(c) if c else app_dir()/"отчет"
+        if c:
+            try:
+                return Path(c).expanduser()
+            except Exception:
+                pass
+        return default_report_dir()
 
     def _write_stats_file(self):
+        """Записать TXT-отчёт. Ошибки не гасятся — их показывает `_finish` (A8/A15)."""
         now = datetime.datetime.now()
+        d = self._report_dir()
         try:
-            d = self._report_dir()
-            d.mkdir(parents=True,exist_ok=True)
-        except Exception:
-            d = self.current_folder or app_dir()
+            d.mkdir(parents=True, exist_ok=True)
+            if not d.is_dir():
+                raise OSError("это не папка")
+        except Exception as ex:
+            raise RuntimeError(f"{d} — {ex}. Выберите другую папку отчётов.")
         out = d / f"_pixforge_stats_{now:%Y-%m-%d_%H-%M-%S}.txt"
+        names_info = (f"  Имена файлов: префикс «{self.settings.get('name_prefix','')}», "
+                      f"суффикс «{self.settings.get('name_suffix','')}»"
+                      if self.settings.get("rename_enabled")
+                      else "  Имена файлов: не меняются (перезапись исходника возможна)")
         L = ["="*70,f"{APP_NAME} — отчёт","="*70,
              f"Версия: {APP_VERSION}",
              f"Дата и время: {now:%Y-%m-%d %H:%M:%S}",
@@ -3246,6 +3934,7 @@ class ConverterApp:
              f"  Входные: {', '.join(sorted(self._input_exts))}",
              f"  Выходные: {', '.join(l for fid,l,_ in OUTPUT_FORMATS if self.out_vars.get(fid)) or '(нет)'}",
              f"  Режим: {'перезапись' if self.settings.get('overwrite_mode') == 'overwrite' else 'пропуск'}",
+             names_info,
              f"  Совпадение: {'полное' if self.settings.get('match_mode') == 'exact' else 'частичное'}",
              f"  Артикулов: {len(parse_lines(self.settings.get('articles','')))}",
              f"  Включ. папки: {', '.join(parse_lines(self.settings.get('include_folders',''))) or '(все)'}",
@@ -3270,21 +3959,36 @@ class ConverterApp:
             if a == "converted":
                 w = ", ".join(e.get("written",[])) or "—"
                 L.append(f"[OK]    {rel}   →   {w}")
+            elif a == "partial":
+                # A9: часть файлов записалась, часть — нет.
+                w = ", ".join(e.get("written",[])) or "—"
+                er = "; ".join(e.get("errors",[])) or "—"
+                L.append(f"[PART]  {rel}   →   записано: {w}; ошибки: {er}")
             elif a == "skipped_existing":
                 L.append(f"[SKIP]  {rel}   уже есть")
             elif a == "skipped_manual":
                 L.append(f"[SKIP]  {rel}   вручную")
             elif a == "error":
                 L.append(f"[ERR]   {rel}   {e.get('error','')}")
-        out.write_text("\n".join(L),encoding="utf-8")
+        try:
+            out.write_text("\n".join(L),encoding="utf-8")
+        except Exception as ex:
+            raise RuntimeError(f"{out} — {ex}. Выберите другую папку отчётов.")
         return out
 
     def _set_status(self, text):
-        self.status_text.value = text
-        try:
-            self.status_text.update()
-        except Exception:
-            pass
+        """Статус можно менять из любого потока — обновление идёт в UI-цикле (A20).
+
+        Раньше `_set_status` вызывался из `scan_files` и других фоновых задач
+        и менял контрол напрямую.
+        """
+        def apply():
+            try:
+                self.status_text.value = text
+                self.status_text.update()
+            except Exception:
+                pass
+        self._ui(apply)
 
     def _refresh_status_hint(self):
         if self.finished or self.idx >= len(self.files):
@@ -3300,11 +4004,22 @@ class ConverterApp:
                 hint += f"  ·  перезапишется: {', '.join(ex)}"
         else:
             hint += "  ·  Y / → сохранить, N / ← пропустить"
+        if self.settings.get("rename_enabled"):
+            hint += f"  ·  имена: {self._affixed_stem('*')}"
         self._set_status(hint)
 
     def _start_work(self, e=None):
+        # A3: пока идёт «Да для всех», повторный старт не нужен.
+        if self.batch_mode:
+            return
         if not self.current_folder or not self.current_folder.is_dir():
             self._snack("Сначала выберите папку.")
+            return
+        # A7: без выбранных форматов вывода запуск бессмысленен — каждый файл
+        # падал с «Не выбран формат вывода», и это попадало в отчёт как ошибка.
+        if not self._format_names():
+            self._snack("Не выбран ни один формат вывода.")
+            self._refresh_start_state()
             return
         miss = []
         for fid,(imp,pip) in OUTPUT_REQUIRED_LIB.items():
@@ -3312,42 +4027,56 @@ class ConverterApp:
                 lbl = next((l for f,l,_ in OUTPUT_FORMATS if f == fid),fid)
                 miss.append((lbl,pip))
         if miss:
-            self._snack("Не хватает: " + ", ".join(m[0] for m in miss))
+            self._snack("Не хватает: " + ", ".join(m[0] for m in miss) +
+                        "  ·  нужен пакет: " + ", ".join(m[1] for m in miss) +
+                        f"  ·  запустите {LAUNCHER_NAME}")
             return
+        self._flush_save()
         self.finished = False
         self.processed = set()
+        self._set_status("Сканирую и применяю фильтры…")
 
         def job():
             folder = self.current_folder
             all_files = self._get_psd_list(folder, force=True)
             if all_files is None:
                 return
-            self.all_found_count = len(all_files)
             af = [p for p in all_files if self._matches_folders(p,folder)]
-            self.all_after_folder_filter = len(af)
             ad = [p for p in af if self._matches_date(p)]
-            self.all_after_date_filter = len(ad)
             arts = parse_lines(self.settings.get("articles",""))
             mode = self.settings.get("match_mode","partial")
             files = [p for p in ad if self._matches_article(p,arts,mode)]
-            self.files = files
-            self.idx = 0
-            self.converted = 0
-            self.skipped = 0
-            self.errors = 0
-            self.log_entries = []
-            if not files:
-                self._set_status(f"Найдено {len(all_files)}, но по фильтрам ничего не подошло.")
-                self.finished = True
-                return
-            self.start_box.visible = False
-            self._set_actions(True)
-            try:
-                self.start_box.update()
-            except Exception:
-                pass
-            self._load_current()
+            self._ui(lambda: self._apply_scan_result(len(all_files), len(af),
+                                                     len(ad), files))
         _run_thread(self.page, job)
+
+    def _apply_scan_result(self, found, after_folder, after_date, files):
+        """Применить результат сканирования — только в UI-потоке (A20)."""
+        self.all_found_count = found
+        self.all_after_folder_filter = after_folder
+        self.all_after_date_filter = after_date
+        self.files = files
+        self.idx = 0
+        self.converted = 0
+        self.skipped = 0
+        self.errors = 0
+        self.log_entries = []
+        self.full_image = None
+        self.full_image_path = None
+        if not files:
+            self._set_status(f"Найдено {found}, но по фильтрам ничего не подошло.")
+            self.finished = True
+            return
+        self.start_box.visible = False
+        self._set_actions(True)
+        try:
+            self.start_box.update()
+        except Exception:
+            pass
+        # A29: явно сообщаем, что это новый прогон и счётчики обнулены.
+        self._set_status(f"Новый прогон · подошло {len(files)} из {found}  ·  "
+                         f"Y — сохранить, N — пропустить, A — все")
+        self._load_current()
 
     def _set_actions(self, v):
         for b in (self.btn_yes,self.btn_no,self.btn_all,self.btn_stop):
@@ -3373,30 +4102,16 @@ class ConverterApp:
             pass
 
     def _load_current(self):
+        """Показать текущий файл: сброс превью здесь, чтение — в фоне."""
         self.full_image = None
+        self.full_image_path = None
         self.preview_img.visible = False
         try:
             self.preview_img.src = ""
         except Exception:
             pass
         if self.idx >= len(self.files):
-            self.preview_img.visible = False
-            self.preview_hint_box.visible = True
-            self.preview_hint.value = ("Обработка завершена. "
-                                         "Нажмите «Стоп / Итог» (Esc), чтобы увидеть итоги.")
-            self.name_text.value = ""
-            self.counter_top.value = (f"{self.idx} / {self.idx}" if self.idx else "0 / 0")
-            try:
-                self.btn_no.disabled = True
-                self.btn_yes.disabled = True
-                self.btn_all.disabled = True
-                self.btn_stop.disabled = False
-            except Exception:
-                pass
-            try:
-                self.page.update()
-            except Exception:
-                pass
+            self._show_finished_state()
             return
         path = self.files[self.idx]
         self._update_counter()
@@ -3411,33 +4126,93 @@ class ConverterApp:
             self.page.update()
         except Exception:
             pass
+        self._update_name_preview()
+        self._load_preview_async(path)
 
+    def _show_finished_state(self):
+        """Все файлы пройдены: погасить превью и показать итоги (A10).
+
+        Раньше программа просила нажать Esc — пользователь думал, что процесс
+        завис. Теперь итоговый диалог открывается сам.
+        """
+        self.preview_img.visible = False
+        self.preview_hint_box.visible = True
+        self.preview_hint.value = "Обработка завершена."
+        self.name_text.value = ""
+        self.counter_top.value = (f"{self.idx} / {self.idx}" if self.idx else "0 / 0")
+        try:
+            self.btn_no.disabled = True
+            self.btn_yes.disabled = True
+            self.btn_all.disabled = True
+            self.btn_stop.disabled = False
+        except Exception:
+            pass
+        try:
+            self.page.update()
+        except Exception:
+            pass
+        if not self.finished and self.files:
+            self._finish(None, force=True)
+
+    def _load_preview_async(self, path):
+        """Прочитать изображение в фоне и показать его, если файл всё ещё текущий.
+
+        A2: поток захватывает путь и перед записью результата сверяет его с
+        текущим — иначе после быстрых Y/→ под именем следующего файла могло
+        сохраниться изображение предыдущего.
+        """
         def job():
             try:
                 img = load_image_any(path)
-                self.full_image = img
+            except Exception as ex:
+                def show_err(ex=ex):
+                    if self.idx >= len(self.files) or self.files[self.idx] != path:
+                        return
+                    self.preview_hint_box.visible = True
+                    self.preview_hint.value = f"⚠ Не удалось открыть файл:\n{ex}"
+                    if not self.finished:
+                        self._set_status("Ошибка чтения. N / ← — пропустить.")
+                    try:
+                        self.page.update()
+                    except Exception:
+                        pass
+                self._ui(show_err)
+                return
+            data_uri = None
+            try:
                 data_uri = pil_to_data_uri(img)
-                self.preview_img.src = data_uri
-                self.preview_img.visible = True
-                self.preview_hint_box.visible = False
+            except Exception as ex:
+                _log_exc(type(ex), ex, ex.__traceback__)
+
+            def apply():
+                if self.idx >= len(self.files) or self.files[self.idx] != path:
+                    return                  # пока читали, переключились на другой файл
+                self.full_image = img
+                self.full_image_path = path
+                if data_uri:
+                    self.preview_img.src = data_uri
+                    self.preview_img.visible = True
+                    self.preview_hint_box.visible = False
                 if not self.finished:
                     self._refresh_status_hint()
-            except Exception as ex:
-                self.preview_hint_box.visible = True
-                self.preview_hint.value = f"⚠ Не удалось открыть файл:\n{ex}"
-                if not self.finished:
-                    self._set_status("Ошибка чтения. N / ← — пропустить.")
-            try:
-                self.page.update()
-            except Exception:
-                pass
+                try:
+                    self.page.update()
+                except Exception:
+                    pass
+            self._ui(apply)
         _run_thread(self.page, job)
 
     def _format_names(self):
         return [l for fid,l,_ in OUTPUT_FORMATS if self.out_vars.get(fid)]
 
     def _target_paths(self, path):
-        stem, parent = path.stem, path.parent
+        """Куда сохранять выбранные форматы.
+
+        A1 (перезапись исходника при совпадении имени) — согласованное
+        поведение по умолчанию и НЕ меняется.
+        A17: основа имени санитизируется; новая опция добавляет префикс/суффикс.
+        """
+        stem, parent = self._affixed_stem(path.stem), path.parent
         wt = self.out_vars["png_t"]
         out = []
         for fid,_,_ in OUTPUT_FORMATS:
@@ -3466,30 +4241,62 @@ class ConverterApp:
         return [p.name for p,_ in self._target_paths(path) if p.exists()]
 
     def _save_image(self, img, path):
+        """Сохранить все выбранные форматы: (записано, пропущено, ошибки).
+
+        A9: раньше исключение на втором формате уходило наверх, и файл
+        попадал в отчёт как полная ошибка, хотя первый формат уже записался.
+        """
         targets = self._target_paths(path)
         if not targets:
             raise ValueError("Не выбран формат вывода")
         ow = self.settings.get("overwrite_mode") == "overwrite"
-        w, sk = [], []
+        written, skipped, errors = [], [], []
         for out,kind in targets:
             if out.exists() and not ow:
-                sk.append(out.name)
+                skipped.append(out.name)
                 continue
-            save_image_in_format(img, out, kind)
-            w.append(out.name)
-        return w, sk
+            try:
+                save_image_in_format(img, out, kind)
+                written.append(out.name)
+            except Exception as ex:
+                errors.append(f"{out.name}: {ex}")
+                _log_text(f"не удалось записать {out}: {ex}", "ERROR")
+        return written, skipped, errors
 
     def _accept(self, e=None):
+        if self.batch_mode:                        # A3
+            return
         if self.finished or self.idx >= len(self.files):
             return
         path = self.files[self.idx]
+        img = self.full_image if self.full_image_path == path else None
+        if img is None:
+            # A2: превью ещё не дочиталось (или это другой файл) — читаем сами,
+            # иначе под именем текущего файла сохранилось бы чужое изображение.
+            try:
+                img = load_image_any(path)
+            except Exception as ex:
+                self.errors += 1
+                self.log_entries.append({"path":path,"action":"error","error":str(ex)})
+                self._snack(f"Ошибка: {ex}")
+                self.processed.add(path)
+                self.idx += 1
+                self._load_current()
+                return
         try:
-            if self.full_image is None:
-                raise ValueError("Изображение не загружено")
-            w, sk = self._save_image(self.full_image, path)
-            if w:
+            w, sk, errs = self._save_image(img, path)
+            if w and errs:
+                self.converted += 1
+                self.log_entries.append({"path":path,"action":"partial","written":w,
+                                         "skipped":sk,"errors":errs})
+                self._snack("Сохранено частично: " + "; ".join(errs))
+            elif w:
                 self.converted += 1
                 self.log_entries.append({"path":path,"action":"converted","written":w,"skipped":sk})
+            elif errs:
+                self.errors += 1
+                self.log_entries.append({"path":path,"action":"error","error":"; ".join(errs)})
+                self._snack("Ошибка: " + "; ".join(errs))
             elif sk:
                 self.skipped += 1
                 self.log_entries.append({"path":path,"action":"skipped_existing","written":[],"skipped":sk})
@@ -3502,6 +4309,8 @@ class ConverterApp:
         self._load_current()
 
     def _reject(self, e=None):
+        if self.batch_mode:                        # A3
+            return
         if self.finished or self.idx >= len(self.files):
             return
         path = self.files[self.idx]
@@ -3512,58 +4321,82 @@ class ConverterApp:
         self._load_current()
 
     def _accept_all(self, e=None):
-        if self.finished:
+        """Сохранить все оставшиеся файлы.
+
+        A3: на время пакетной обработки ручные кнопки блокируются и
+        `batch_mode` не даёт `_accept`/`_reject`/`_start_work` вмешаться —
+        раньше быстрое нажатие Y или F5 давало двойную обработку и сдвиг idx.
+        """
+        if self.finished or self.batch_mode:
             return
+        if not self.files:
+            return
+        self.batch_mode = True
+        self._set_actions(False)
+        self._set_status("Сохраняю все оставшиеся файлы…")
 
         def job():
-            while self.idx < len(self.files):
-                path = self.files[self.idx]
-                try:
-                    img = self.full_image or load_image_any(path)
-                    w, sk = self._save_image(img, path)
-                    if w:
-                        self.converted += 1
-                        self.log_entries.append({"path":path,"action":"converted","written":w,"skipped":sk})
-                    elif sk:
-                        self.skipped += 1
-                        self.log_entries.append({"path":path,"action":"skipped_existing","written":[],"skipped":sk})
-                except Exception as ex:
-                    self.errors += 1
-                    self.log_entries.append({"path":path,"action":"error","error":str(ex)})
-                self.processed.add(path)
-                self.full_image = None
-                self.idx += 1
-            self.preview_img.visible = False
-            self.preview_hint_box.visible = True
-            self.preview_hint.value = ("Обработка завершена. "
-                                         "Нажмите «Стоп / Итог» (Esc), чтобы увидеть итоги.")
-            self.name_text.value = ""
-            self.counter_top.value = f"{self.idx} / {self.idx}"
             try:
-                self.btn_no.disabled = True
-                self.btn_yes.disabled = True
-                self.btn_all.disabled = True
-                self.btn_stop.disabled = False
-            except Exception:
-                pass
-            try:
-                self.page.update()
-            except Exception:
-                pass
+                while self.idx < len(self.files):
+                    path = self.files[self.idx]
+                    try:
+                        img = self.full_image if self.full_image_path == path else None
+                        if img is None:
+                            img = load_image_any(path)
+                        w, sk, errs = self._save_image(img, path)
+                        if w and errs:
+                            self.converted += 1
+                            self.log_entries.append({"path":path,"action":"partial",
+                                                     "written":w,"skipped":sk,"errors":errs})
+                        elif w:
+                            self.converted += 1
+                            self.log_entries.append({"path":path,"action":"converted",
+                                                     "written":w,"skipped":sk})
+                        elif errs:
+                            self.errors += 1
+                            self.log_entries.append({"path":path,"action":"error",
+                                                     "error":"; ".join(errs)})
+                        elif sk:
+                            self.skipped += 1
+                            self.log_entries.append({"path":path,"action":"skipped_existing",
+                                                     "written":[],"skipped":sk})
+                    except Exception as ex:
+                        self.errors += 1
+                        self.log_entries.append({"path":path,"action":"error","error":str(ex)})
+                    self.processed.add(path)
+                    self.full_image = None
+                    self.full_image_path = None
+                    self.idx += 1
+            except Exception as ex:
+                _log_exc(type(ex), ex, ex.__traceback__)
+            finally:
+                self._ui(self._finish_batch)
         _run_thread(self.page, job)
 
-    def _finish(self, e=None):
+    def _finish_batch(self):
+        """Завершение «Да для всех» — в UI-потоке (A3/A20) и сразу с итогами (A10)."""
+        self.batch_mode = False
+        self.full_image = None
+        self.full_image_path = None
+        self._show_finished_state()
+
+    def _finish(self, e=None, force=False):
         if self.finished:
             return
-        if e is None and not self.log_entries:
+        if e is None and not force and not self.log_entries:
             return
         self.finished = True
-        stats = None
+        self.batch_mode = False
+        self._flush_save()
+        # A8: если отчёт не записался, пользователь должен это увидеть, а не
+        # «Обработка завершена» без причины.
+        stats, stats_err = None, None
         if self.settings.get("save_stats"):
             try:
                 stats = self._write_stats_file()
-            except Exception:
-                pass
+            except Exception as ex:
+                stats_err = str(ex)
+                _log_exc(type(ex), ex, ex.__traceback__)
         msg = (f"Обработка завершена.\n\n"
                f"Всего файлов: {self.all_found_count}\n"
                f"После папок: {self.all_after_folder_filter}\n"
@@ -3574,6 +4407,8 @@ class ConverterApp:
                f"Ошибок: {self.errors}")
         if stats:
             msg += f"\n\nОтчёт: {stats}"
+        if stats_err:
+            msg += f"\n\n⚠ Отчёт не сохранён: {stats_err}"
 
         def close_dlg(ev):
             self._close_dlg(dlg)
@@ -3603,6 +4438,9 @@ class ConverterApp:
             key = (e.key or "").lower()
         except Exception:
             return
+        # A11: пока открыт модальный диалог, работает только Esc.
+        if self._active_dialog is not None and key != "escape":
+            return
         if key == "escape" and self._active_dialog is not None:
             try:
                 self._close_dlg(self._active_dialog)
@@ -3612,7 +4450,7 @@ class ConverterApp:
         if key == "f5":
             self._start_work(None)
             return
-        if self.finished:
+        if self.finished or self.batch_mode:       # A3
             return
         if key in ("n","arrow left"):
             self._reject()
@@ -3626,14 +4464,32 @@ class ConverterApp:
 # ============================================================================
 #  ТОЧКА ВХОДА
 # ============================================================================
+def _start_app():
+    """Универсальный запуск: ft.run() для Flet >= 1.0, ft.app() для Flet 0.2x—0.8x."""
+    run = getattr(ft, "run", None)
+    if run is not None:                     # Flet 1.x
+        run(ConverterApp)
+        return
+    app = getattr(ft, "app", None)
+    if app is not None:                     # Flet 0.2x—0.8x
+        app(target=ConverterApp)
+        return
+    raise RuntimeError("В этой версии Flet нет ни ft.run(), ни ft.app()")
+
 if __name__ == "__main__":
     try:
-        ft.app(target=ConverterApp)
+        _start_app()
     except Exception as e:
         tb = traceback.format_exc()
         try:
-            LOG_PATH.write_text(tb, encoding="utf-8")
+            with LOG_PATH.open("a",encoding="utf-8") as f:
+                f.write(f"\n--- {datetime.datetime.now():%Y-%m-%d %H:%M:%S} ---\n{tb}")
         except Exception:
             pass
-        print(f"Ошибка: {e}\n\n{tb}")
-        input("Enter...")
+        # input() здесь убран: под pythonw.exe консоли нет, и он падал
+        # с RuntimeError: lost sys.stdin, маскируя настоящую ошибку.
+        try:
+            if sys.stdout is not None and sys.stderr is not None:
+                print(f"Ошибка: {e}\n\n{tb}")
+        except Exception:
+            pass

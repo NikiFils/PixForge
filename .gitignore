@@ -19,6 +19,7 @@ pixforge_error.log
 
 .pixforge_settings.json
 .psd_converter_gui.json
+.pixforge_skip_install.json
 
 *.bak
 *.tmp
