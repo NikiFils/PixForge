@@ -1,0 +1,25 @@
+# Python CI для PixForge (шаблон набора `_Project-kit`: templates\python-ci.yml).
+# Шаблон запускал pytest; в PixForge тестов нет, поэтому проверяются две вещи:
+#   1) весь код компилируется (py_compile);
+#   2) логика проверки зависимостей и отказа формата AVIF не сломана
+#      (_exchange/checks/check_deps_frozen.py).
+# Сборка .exe здесь НЕ выполняется: она требует Python 3.15 + flet + PyInstaller
+# и делается локально `build_exe.py`, а готовый .exe выкладывается релизом.
+name: Python CI
+
+on: [push, pull_request]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.15'
+          allow-prereleases: true
+      # py_compile только разбирает файлы: ни flet, ни Pillow не нужны.
+      - name: Синтаксис (py_compile)
+        run: python -m py_compile PixForge.pyw PixForge_launcher.pyw build_exe.py
+      - name: Зависимости и отказ формата AVIF
+        run: python _exchange/checks/check_deps_frozen.py

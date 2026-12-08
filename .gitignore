@@ -3,6 +3,8 @@ __pycache__/
 *$py.class
 
 build/
+build/temp/
+build/spec/
 dist/
 *.egg-info/
 .eggs/
@@ -12,6 +14,11 @@ dist/
 warn-*.txt
 xref-*.html
 base_library.zip
+
+# Сборка (build_exe.py). Готовые .exe выкладываются только через
+# `gh release create` — в git они не попадают никогда.
+OUT/
+*.exe
 
 *.log
 pixforge_pip.log

@@ -177,11 +177,23 @@ def _install_skipped():
         return set()
 
 def _missing_packages():
-    """Недостающие пакеты: [{'import_name','pip_name','description','critical'}]."""
+    """Недостающие пакеты: [{'import_name','pip_name','description','critical'}].
+
+    В собранном `.exe` (sys.frozen == True) необязательные пакеты не проверяются
+    вовсе: их отсутствие — штатная ситуация (у `pillow-avif-plugin` под Python
+    3.15 нет ни одного wheel), а модальное окно «неполный набор библиотек» при
+    каждом старте только мешает. Обязательные пакеты проверяются как раньше.
+
+    Функциональность формата при этом не теряется: выбор AVIF проверяется в
+    `_start_work` по `OUTPUT_REQUIRED_LIB` и пользователь получает подсказку,
+    какой пакет поставить.
+    """
     skip = _install_skipped()
+    frozen = bool(getattr(sys, "frozen", False))
     return [{"import_name":i,"pip_name":p,"description":d,"critical":c}
             for i,p,d,c in REQUIRED_PACKAGES
-            if not _is_installed(i) and p not in skip]
+            if not _is_installed(i) and p not in skip
+            and not (frozen and not c)]
 
 def _msgbox(text, title=APP_NAME, icon=0x40):
     """Окно сообщения средствами Windows API — без сторонних библиотек.
@@ -514,6 +526,11 @@ OUTPUT_FORMATS = [
     ("bmp","BMP",False),("pdf","PDF",False),("avif","AVIF",False),
 ]
 OUTPUT_REQUIRED_LIB = {"avif":("pillow_avif","pillow-avif-plugin")}
+# Текст предупреждения рядом с форматом, для которого не установлен пакет.
+# Показывается в интерфейсе сразу при старте: модальное окно «неполный набор
+# библиотек» при запуске .exe убрано, но пользователь должен видеть, что
+# формат пока недоступен, — ещё до нажатия СТАРТ.
+OUTPUT_LIB_MISSING_TEXT = "⚠ Пакет не установлен"
 # Входные расширения, которым нужна отдельная библиотека (A26).
 INPUT_EXT_LIB = {
     ".pdf":("fitz","pymupdf"),
@@ -1863,13 +1880,28 @@ class ConverterApp:
 
         out_boxes = []
         self._out_containers = []
+        # Тексты «⚠ Пакет не установлен» по формату вывода (сейчас — AVIF).
+        # Создаются всегда, видимы только если нужной библиотеки нет: раньше
+        # про отсутствующий pillow-avif-plugin сообщалось лишь при нажатии
+        # СТАРТ, а модальное окно на старте .exe убрано совсем.
+        self.out_warn_texts = {}
         for fid,label,_ in OUTPUT_FORMATS:
             cb = _cb(value=self.out_vars[fid],
                       on_change=lambda e,fid=fid: self._on_output_toggle(fid,_ev(e)))
             lbl = ft.Text(label, size=TXT_SIZE, color=C_ON_SURF,
                            no_wrap=False, max_lines=2, expand=True)
+            body = lbl
+            req = OUTPUT_REQUIRED_LIB.get(fid)
+            if req:
+                imp, pip = req
+                warn = ft.Text(OUTPUT_LIB_MISSING_TEXT, size=HINT_SIZE,
+                               color=C_WARN, italic=True, no_wrap=False,
+                               tooltip=f"нужен пакет: {pip}")
+                warn.visible = not _is_installed(imp)
+                self.out_warn_texts[fid] = warn
+                body = ft.Column([lbl, warn], spacing=0, tight=True, expand=True)
             cont = ft.Container(
-                content=ft.Row([cb, lbl], spacing=4, tight=True,
+                content=ft.Row([cb, body], spacing=4, tight=True,
                                 vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 col={"xs": 12, "sm": 6, "md": 4, "lg": 3, "xl": 3})
             self._out_containers.append(cont)
