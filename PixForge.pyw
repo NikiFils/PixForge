@@ -474,14 +474,40 @@ C_OUT_VAR      = _col("OUTLINE_VARIANT", _col("OUTLINE","#ccc"))
 BG_APP         = _col("SURFACE", "#f7f7f7")
 C_WARN         = _col("ERROR", "#c62828")
 
-# A28: всё, что зависит от темы, — в одном месте. Раньше белый ползунок
-# переключателя и цвет подсказки превью были захардкожены в пяти местах и при
-# смене темы не пересчитывались.
+# A28: всё, что зависит от темы, — в одном месте.
+# A31 (08.12.2026): цвета фона страницы и фона превью заданы явно, по теме.
+#   Было: `preview_dark_bg` = "#000000" в ОБЕИХ темах (на чёрном не видно теней
+#   на картинке), в тёмной теме `preview_bg` стоял светлый "#e8e8e8", а
+#   `page.bgcolor` не задавался вовсе — фон страницы оставался от прежней темы.
+#   Стало: в светлой теме фон превью светло-серый, в тёмной — тёмно-серый;
+#   чёрного нет ни в одном состоянии, поэтому тени видны всегда.
 PALETTES = {
-    "light": {"preview_bg":"#f7f7f7", "preview_hint":"#6b6b6b",
-              "thumb":"#ffffff", "preview_dark_bg":"#000000"},
-    "dark":  {"preview_bg":"#e8e8e8", "preview_hint":"#c8c8d8",
-              "thumb":"#ffffff", "preview_dark_bg":"#000000"},
+    "light": {
+        "page_bg":         "#ffffff",   # фон страницы
+        "surface_high":    "#ededed",   # карточки и секции (surfacecontainerhigh)
+        "surface_highest": "#f7f7f7",   # полоса подсказок, чипы
+        "outline_var":     "#c4c7c5",   # линии-разделители
+        "on_var":          "#44474e",   # второстепенный текст
+        "on_surf":         "#1b1b1f",   # основной текст
+        "preview_bg":      "#f0f2f4",   # превью, положение «Светлый» — светло-серый
+        "preview_dark_bg": "#d5dae0",   # превью, положение «Тёмный» — но не чёрный
+        "preview_hint":    "#5f6368",
+        "thumb":           "#ffffff",
+        "track_off":       "#d6d9dd",
+    },
+    "dark": {
+        "page_bg":         "#121212",
+        "surface_high":    "#292929",
+        "surface_highest": "#1f1f1f",
+        "outline_var":     "#3a3d42",
+        "on_var":          "#c4c7cf",
+        "on_surf":         "#e6e1e9",
+        "preview_bg":      "#33383f",   # приглушённый серый, «Светлый»
+        "preview_dark_bg": "#262a30",   # тёмно-серый, НЕ чёрный — тени видны
+        "preview_hint":    "#9aa0a6",
+        "thumb":           "#ffffff",
+        "track_off":       "#3a3d42",
+    },
 }
 
 def _run_thread(page, fn):
@@ -1080,6 +1106,10 @@ class ConverterApp:
         page.padding = PAD
         page.spacing = 0
         self.settings = load_settings()
+        # A28/A31: палитра одним словарём, пересчитывается при смене темы.
+        # Важно: поле создаётся ДО `_apply_theme()` — раньше его обнуляли ниже
+        # по коду, и палитра терялась сразу после применения темы.
+        self.palette = {}
         self._apply_theme(self.settings.get("theme","system"))
 
         self.picker = ft.FilePicker()
@@ -1146,8 +1176,6 @@ class ConverterApp:
         self._active_dialog = None
         self._tooltip_targets = []
         self._top_row_alignment = None
-        # A28: палитра одним словарём, пересчитывается при смене темы.
-        self.palette = {}
 
         self._build_ui()
         try:
@@ -1268,11 +1296,12 @@ class ConverterApp:
     # процесса и будил UI даже после закрытия окна.
 
     def _apply_theme(self, mode):
-        """Сменить тему и пересчитать палитру (A28).
+        """Сменить тему и пересчитать палитру (A28, A31).
 
-        Раньше цвета были размазаны по коду (белый ползунок переключателя,
-        `#c8c8d8` у подсказки превью, «светлый/тёмный» фон) и при смене темы
-        не пересчитывались.
+        Меняется и тема Flet (`page.theme_mode` — от неё зависят кнопки, поля,
+        диалоги), и явные цвета из словаря `PALETTES`: фон страницы, карточки,
+        фон превью. Раньше цвета были размазаны по коду и при смене темы не
+        пересчитывались — интерфейс оставался от прежней темы.
         """
         try:
             if mode == "dark":
@@ -1283,7 +1312,11 @@ class ConverterApp:
                 self.page.theme_mode = ft.ThemeMode.SYSTEM
         except Exception:
             pass
-        self.palette = PALETTES.get(self._resolve_theme_mode(), PALETTES["light"])
+        # Палитра берётся по НАСТОЯЩЕЙ теме (в режиме «Системная» — по
+        # яркости платформы), иначе в тёмной системе интерфейс получал
+        # светлые цвета превью.
+        self.palette = dict(PALETTES.get(self._resolve_theme_mode(),
+                                         PALETTES["light"]))
         self._apply_palette()
 
     def _resolve_theme_mode(self):
@@ -1299,17 +1332,68 @@ class ConverterApp:
                 return "light"
         except Exception:
             pass
+        # «Системная»: яркость платформы не пришла — смотрим на фактическую
+        # тему Flet, иначе в тёмной системе оставалась светлая палитра.
+        try:
+            if self.page.theme_mode == ft.ThemeMode.DARK:
+                return "dark"
+        except Exception:
+            pass
         return "light"
 
+    def _palette(self):
+        """Активная палитра (с подстраховкой, если поля ещё нет)."""
+        pal = getattr(self, "palette", None)
+        if not pal:
+            pal = PALETTES.get(self._resolve_theme_mode(), PALETTES["light"])
+            self.palette = dict(pal)
+        return pal
+
     def _apply_palette(self):
-        """Перерисовать всё, что зависит от палитры (A28)."""
-        pal = self.palette or PALETTES["light"]
+        """Перерисовать всё, что зависит от палитры (A28, A31).
+
+        Крупные поверхности (страница, карточки, секции, полоса подсказок)
+        получают ЯВНЫЙ цвет из палитры: символические цвета Flet
+        (`surfacecontainerhigh` и т. п.) тоже меняются с темой, но фон
+        страницы и фон превью заданы жёстко — иначе после переключения темы
+        оставался цвет прежней темы.
+        """
+        pal = self._palette()
+        # 1) фон страницы
+        try:
+            self.page.bgcolor = pal["page_bg"]
+        except Exception:
+            pass
+        # 2) переключатель фона превью
         try:
             sw = getattr(self, "dark_switch", None)
             if sw is not None:
-                sw.set_thumb_color(pal["thumb"])
+                sw.set_colors(thumb=pal["thumb"], track_off=pal["track_off"])
         except Exception:
             pass
+        # 3) карточки и секции — один цвет поверхности
+        cards = [getattr(self, name, None) for name in
+                 ("_top_card", "_folder_card", "sec_formats", "sec_articles",
+                  "sec_filters", "sec_stats")]
+        for ctrl in cards:
+            if ctrl is None:
+                continue
+            try:
+                ctrl.bgcolor = pal["surface_high"]
+                ctrl.update()
+            except Exception:
+                pass
+        # 4) полоса подсказок горячих клавиш
+        for ctrl, role in ((getattr(self, "hot_bar", None), "surface_highest"),
+                           (getattr(self, "sash_inner", None), "outline_var")):
+            if ctrl is None:
+                continue
+            try:
+                ctrl.bgcolor = pal[role]
+                ctrl.update()
+            except Exception:
+                pass
+        # 5) фон превью и подсказка в нём
         if hasattr(self, "preview_container"):
             self._apply_preview_bg()
 
@@ -1866,6 +1950,8 @@ class ConverterApp:
                    run_alignment=ft.MainAxisAlignment.START,
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
         )
+        # A31: ссылка нужна, чтобы перекрашивать карточку при смене темы.
+        self._folder_card = folder_card
 
         # ---- Карточка "Форматы и поведение" ----
         self.preset_dd = _dd(value=self._current_preset(),
@@ -3208,14 +3294,19 @@ class ConverterApp:
         self._apply_preview_bg()
 
     def _apply_preview_bg(self):
-        """Фон превью и цвет подсказки берутся из палитры темы (A28)."""
-        pal = self.palette or PALETTES["light"]
+        """Фон превью и цвет подсказки берутся из палитры темы (A28, A31).
+
+        Чёрного фона здесь нет ни в одной теме: на абсолютно чёрном не видно
+        теней на картинке. В светлой теме — светло-серый, в тёмной — тёмно-серый,
+        а переключатель «Светлый / Тёмный» выбирает более светлый или более
+        тёмный оттенок В ПРЕДЕЛАХ текущей темы.
+        """
+        pal = self._palette()
         if self.settings.get("dark_preview"):
-            self.preview_bg = pal.get("preview_dark_bg", "#000000")
-            hint = pal.get("preview_hint", "#c8c8d8")
+            self.preview_bg = pal.get("preview_dark_bg") or "#262a30"
         else:
-            self.preview_bg = C_SURF_HIGH
-            hint = C_ON_VAR
+            self.preview_bg = pal.get("preview_bg") or "#f0f2f4"
+        hint = pal.get("preview_hint") or C_ON_VAR
         try:
             self.preview_hint.color = hint
             self.preview_hint.update()
