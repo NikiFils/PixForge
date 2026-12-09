@@ -608,7 +608,7 @@ class LauncherWindow:
 
         self.root = tk.Tk()
         self.root.title("PixForge — установка зависимостей")
-        self.root.geometry("880x660")
+        self.root.geometry("880x700")
         self.root.minsize(720, 520)
         try:
             self.root.update_idletasks()
@@ -652,8 +652,10 @@ class LauncherWindow:
 
         mid = ttk.Frame(self.root, padding=(pad, pad, pad, 0))
         mid.pack(fill="both", expand=False)
+        # height=10 — все 10 пакетов из REQUIRED_PACKAGES видны без прокрутки
+        # (при height=9 последняя строка, часто именно отсутствующая, уходила вниз).
         self.tree = ttk.Treeview(mid, columns=("pkg", "desc", "ver", "state"),
-                                 show="headings", height=9)
+                                 show="headings", height=10)
         for col, title, width in (("pkg", "Пакет", 220), ("desc", "Назначение", 150),
                                   ("ver", "Версия", 110), ("state", "Состояние", 190)):
             self.tree.heading(col, text=title)
